@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+
+# Source this file from ~/.bashrc. Bash 4+ is required for READLINE_LINE.
+
+navio_project() {
+    local root="${NAVIO_PROJECT_ROOT:-$HOME/proj}"
+    local selected
+
+    if [[ ! -d "$root" ]]; then
+        printf 'navio: project root is not a directory: %s\n' "$root" >&2
+        return 2
+    fi
+
+    selected="$(command navio -dir "$root")" || return $?
+    [[ -n "$selected" ]] || return 1
+    builtin cd -- "$root/$selected"
+}
+
+navio_history() {
+    local selected
+
+    # fc -ln still prefixes a tab (or spaces) even with -n.
+    selected="$(builtin fc -lnr 1 | command sed 's/^[[:space:]]*//' | command navio)" || return $?
+    [[ -n "$selected" ]] || return 1
+
+    if [[ ${NAVIO_READLINE_WIDGET:-0} == 1 ]]; then
+        READLINE_LINE="$selected"
+        READLINE_POINT=${#READLINE_LINE}
+    else
+        printf '%s\n' "$selected"
+    fi
+}
+
+alias nh=navio_history
+alias pj=navio_project
+
+if [[ $- == *i* ]]; then
+    if ((BASH_VERSINFO[0] >= 4)); then
+        bind -x '"\C-r":NAVIO_READLINE_WIDGET=1 navio_history'
+    else
+        printf 'navio: Ctrl-R history requires Bash 4 or newer\n' >&2
+    fi
+fi

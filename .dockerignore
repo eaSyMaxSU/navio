@@ -1,0 +1,10 @@
+**
+!src/
+!src/**
+!tests/
+!tests/**
+!scripts/
+!scripts/**
+!Makefile
+!Dockerfile
+!Dockerfile.valgrind
