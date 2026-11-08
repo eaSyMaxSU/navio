@@ -107,7 +107,9 @@ buffer safely.
 | `Backspace` | Delete character |
 
 The selected candidate is written to stdout. The interactive display is
-written to the terminal. The interface is monochrome: a plain search field,
+written to the terminal as a 10-line inline window below the cursor, not a
+full-screen view; it is cleared on exit, leaving the prompt and scrollback in
+place. The interface is monochrome: a plain search field,
 reverse-video selection, and bold matched characters. There are no prompt
 arrows, selection markers, or result counts. Empty lists show `No items`;
 searches without results show `No matches`.

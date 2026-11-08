@@ -305,7 +305,7 @@ static void test_frame_layout_and_resize(void) {
 
   state.match_count = 3;
   state.selected_idx = 2;
-  render_resize(&state, 2, 80);
+  render_resize(&state, 3, 80);
   assert(state.visible_rows == 1 && state.scroll_offset == 2);
   capture_frame(&state, frame, sizeof(frame));
   frame_text(frame, plain, 2, 80);
@@ -320,7 +320,7 @@ static void test_frame_layout_and_resize(void) {
       capture_frame(&state, frame, sizeof(frame));
       frame_text(frame, plain, rows, cols);
       char cursor[32];
-      snprintf(cursor, sizeof(cursor), "\033[1;%dH", cols > 1 ? cols : 1);
+      snprintf(cursor, sizeof(cursor), "\033[%dG", cols > 1 ? cols : 1);
       assert(strstr(frame, cursor) != NULL);
     }
   }
@@ -332,6 +332,35 @@ static void test_frame_layout_and_resize(void) {
   frame_text(frame, plain, 24, 80);
   assert(strcmp(plain, " search\n No items") == 0);
   appstate_destroy(&state);
+}
+
+static void test_inline_window_height(void) {
+  assert(render_window_rows(1) == 1);
+  assert(render_window_rows(3) == 2);
+  assert(render_window_rows(11) == 10);
+  assert(render_window_rows(200) == MAX_TUI_ROWS);
+  assert(MAX_TUI_ROWS == 10);
+
+  AppState state;
+  appstate_init(&state);
+  const char *candidates[] = {"c"};
+  appstate_add_candidates(&state, candidates, 1);
+  for (int i = 0; i < 50; i++)
+    state.matches[i] = (MatchEntry){.index = 0, .score = 0};
+  state.match_count = 50;
+  render_resize(&state, 60, 80);
+  assert(state.visible_rows == 9);
+
+  char frame[8192], plain[8192];
+  capture_frame(&state, frame, sizeof(frame));
+  frame_text(frame, plain, MAX_TUI_ROWS, 80);
+  /* Inline: no absolute positioning or alternate screen, and the cursor
+   * returns from the last match row to the search line. */
+  assert(strstr(frame, "\033[H") == NULL);
+  assert(strstr(frame, "1049") == NULL);
+  assert(strstr(frame, "\033[9A\033[2G") != NULL);
+  appstate_destroy(&state);
+  printf("  PASS: test_inline_window_height\n");
 }
 
 static void test_large_frame_keeps_cursor_restore(void) {
@@ -372,6 +401,7 @@ int main(void) {
   test_highlight_small_widths();
   test_frame_layout_and_resize();
   test_large_frame_keeps_cursor_restore();
+  test_inline_window_height();
   printf("All render tests passed.\n");
   return 0;
 }

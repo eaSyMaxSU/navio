@@ -6,14 +6,19 @@
 #include <string.h>
 #include <unistd.h>
 
+int render_window_rows(int term_rows) {
+  int rows = term_rows - 1;
+  if (rows > MAX_TUI_ROWS)
+    rows = MAX_TUI_ROWS;
+  return rows > 0 ? rows : 1;
+}
+
 void render_resize(AppState *state, int rows, int cols) {
   state->term_rows = rows > 0 ? rows : 1;
   state->term_cols = cols > 0 ? cols : 1;
-  state->visible_rows = state->term_rows - 1;
+  state->visible_rows = render_window_rows(state->term_rows) - 1;
   if (state->visible_rows < 1)
     state->visible_rows = 1;
-  if (state->visible_rows > MAX_TUI_ROWS - 1)
-    state->visible_rows = MAX_TUI_ROWS - 1;
 
   if (state->selected_idx < state->scroll_offset)
     state->scroll_offset = state->selected_idx;
@@ -30,7 +35,7 @@ void render_frame(AppState *state, FuzzyContext *fctx) {
   rbuf_init(&rb);
 
   rbuf_append(&rb, "\033[?25l", 6);
-  rbuf_append(&rb, "\033[H\033[0m\033[2K", 11);
+  rbuf_append(&rb, "\r\033[0m\033[2K", 9);
 
   /* Leave the last column free to avoid terminal autowrap. */
   int width = state->term_cols - 2;
@@ -52,7 +57,7 @@ void render_frame(AppState *state, FuzzyContext *fctx) {
   }
 
   int visible = state->visible_rows;
-  if (state->term_rows < 2)
+  if (render_window_rows(state->term_rows) < 2)
     visible = 0;
   size_t remaining = 0;
   if (state->scroll_offset >= 0 &&
@@ -63,8 +68,10 @@ void render_frame(AppState *state, FuzzyContext *fctx) {
   if (remaining == 0 && visible > 0)
     visible = 1;
 
+  int lines_down = 0;
   for (int row = 0; row < visible; row++) {
     rbuf_append(&rb, "\r\n\033[2K", 6);
+    lines_down++;
     rbuf_append(&rb, " ", (size_t)padding);
 
     if (remaining == 0) {
@@ -101,7 +108,10 @@ void render_frame(AppState *state, FuzzyContext *fctx) {
   }
 
   rbuf_append(&rb, "\033[J", 3);
-  rbuf_appendf(&rb, "\033[1;%zuH", query_len + (size_t)padding + 1);
+  /* Return to the window's first line using relative movement only. */
+  if (lines_down > 0)
+    rbuf_appendf(&rb, "\033[%dA", lines_down);
+  rbuf_appendf(&rb, "\033[%zuG", query_len + (size_t)padding + 1);
   rbuf_append(&rb, "\033[?25h", 6);
   rbuf_flush(&rb, STDERR_FILENO);
   state->dirty = false;

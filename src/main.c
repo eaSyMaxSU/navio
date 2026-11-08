@@ -172,6 +172,7 @@ int main(int argc, char **argv) {
   terminal_enable_raw();
   WinSize ws = terminal_get_size();
   render_resize(&state, ws.rows, ws.cols);
+  terminal_begin_inline(render_window_rows(ws.rows));
 
   FuzzyContext fctx = fuzzy_ctx_create();
 

@@ -11,6 +11,7 @@
 static struct termios original_termios;
 static volatile sig_atomic_t raw_mode_enabled = 0;
 static volatile sig_atomic_t resize_flag = 0;
+static volatile sig_atomic_t inline_active = 0;
 static int atexit_registered = 0;
 
 static void sigwinch_handler(int sig) {
@@ -70,9 +71,6 @@ void terminal_enable_raw(void) {
     exit(2);
   }
 
-  /* Enter alternate screen buffer */
-  retry_write(STDERR_FILENO, "\033[?1049h", 8);
-
   raw_mode_enabled = 1;
 
   if (!atexit_registered) {
@@ -102,11 +100,36 @@ void terminal_enable_raw(void) {
     perror("navio: signal(SIGPIPE)");
 }
 
+void terminal_begin_inline(int height) {
+  if (!raw_mode_enabled || inline_active)
+    return;
+  if (height < 1)
+    height = 1;
+
+  /* Line feeds scroll the screen when needed so `height` lines exist below
+   * the cursor line; moving back up keeps the original column. Then save
+   * the origin and place the cursor at the start of the window's first
+   * line, directly below the origin. */
+  char buf[64];
+  int len = 0;
+  for (int i = 0; i < height && len < (int)sizeof(buf) - 24; i++)
+    buf[len++] = '\n';
+  len += snprintf(buf + len, sizeof(buf) - (size_t)len,
+                  "\033[%dA\0337\033[B\r", len);
+  retry_write(STDERR_FILENO, buf, (size_t)len);
+  inline_active = 1;
+}
+
 void terminal_disable_raw(void) {
   if (!raw_mode_enabled)
     return;
+  if (inline_active) {
+    /* Restore the origin, clear the window below it, and return. */
+    static const char clear_window[] = "\0338\033[B\r\033[0m\033[J\0338";
+    retry_write(STDERR_FILENO, clear_window, sizeof(clear_window) - 1);
+    inline_active = 0;
+  }
   retry_write(STDERR_FILENO, "\033[?25h", 6);    /* Show cursor */
-  retry_write(STDERR_FILENO, "\033[?1049l", 8);  /* Leave alt screen */
   retry_tcsetattr(STDIN_FILENO, TCSAFLUSH, &original_termios);
   raw_mode_enabled = 0;
 }

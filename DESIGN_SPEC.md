@@ -96,7 +96,7 @@ published after rapid typing.
 | `input.c` | Parse terminal key sequences |
 | `render.c` / `render_buf.c` | Build and emit bounded ANSI frames |
 | `state.c` | Own candidates, query, matches, and scorer synchronization |
-| `terminal.c` | Raw mode, alternate screen, resize, and restoration |
+| `terminal.c` | Raw mode, inline window, resize, and restoration |
 | `main.c` | Ingestion, event loop, selection, and cleanup |
 
 Candidate storage uses fixed-size pointer chunks backed by a string arena.
@@ -131,6 +131,11 @@ does not match it.
 - Candidate bytes outside printable ASCII `0x20..0x7e` render as spaces, preventing
   candidate-supplied terminal escape sequences.
 - Rendering uses a fixed-capacity output buffer and bounded terminal rows.
+- The UI is an inline window, not a full-screen alternate screen: ten lines
+  (search field plus nine matches) open directly below the cursor line,
+  scrolling the screen if needed. Frames use only relative cursor movement.
+  On exit the window is cleared and the cursor returns to its original
+  position, leaving the shell prompt and scrollback intact.
 - `Ctrl-C` and `Esc` cancel without output.
 
 ## 7. Shell Integrations
