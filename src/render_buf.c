@@ -48,11 +48,9 @@ void rbuf_flush(RenderBuf *rb, int fd) {
   rb->len = 0;
 }
 
-static void rbuf_append_display_char(RenderBuf *rb, unsigned char c) {
-  if (c >= 0x20 && c <= 0x7e)
-    rbuf_append(rb, (const char *)&c, 1);
-  else
-    rbuf_append(rb, " ", 1);
+static inline void rbuf_append_display_char(RenderBuf *rb, unsigned char c) {
+  if (rb->len < RENDER_BUF_SIZE)
+    rb->buf[rb->len++] = (c >= 0x20 && c <= 0x7e) ? (char)c : ' ';
 }
 
 void rbuf_append_highlighted(RenderBuf *rb, const char *text, int text_len,

@@ -2,6 +2,7 @@
 #define FUZZY_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* Scoring constants */
 #define SCORE_MATCH 16
@@ -14,15 +15,26 @@
 
 /* Pre-allocated DP buffers */
 typedef struct {
-  int *H_prev;
-  int *H_curr;
-  int *gap_prev;
-  int *gap_curr;
+  int *H;
+  uint8_t *cand_lower;
   size_t buf_cap;
 } FuzzyContext;
 
+/* Pre-lowercased query for repeated scoring across many candidates. */
+typedef struct {
+  const char *raw;
+  uint8_t lower[256];
+  size_t len;
+} FuzzyQuery;
+
 FuzzyContext fuzzy_ctx_create(void);
 void fuzzy_ctx_destroy(FuzzyContext *ctx);
+
+void fuzzy_query_init(FuzzyQuery *fq, const char *query, size_t qlen);
+
+/* Fast path for scoring many candidates against one prepared query. */
+int fuzzy_score_prepared(FuzzyContext *ctx, const FuzzyQuery *fq,
+                         const char *candidate, size_t clen);
 
 /* Returns match score, or -1 if no match */
 int fuzzy_score_ctx(FuzzyContext *ctx, const char *query, size_t qlen,

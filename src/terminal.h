@@ -20,4 +20,8 @@ WinSize terminal_get_size(void);
   * flag */
 int terminal_resize_pending(void);
 
+/* Register a non-blocking pipe write end to wake select() on SIGWINCH.
+ * Pass -1 to unregister. */
+void terminal_set_wakeup_fd(int fd);
+
 #endif /* TERMINAL_H */

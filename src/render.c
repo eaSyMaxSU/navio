@@ -28,6 +28,7 @@ void render_resize(AppState *state, int rows, int cols) {
 }
 
 void render_frame(AppState *state, FuzzyContext *fctx) {
+  (void)fctx;
   if (!state->dirty)
     return;
 
@@ -90,7 +91,7 @@ void render_frame(AppState *state, FuzzyContext *fctx) {
     const Candidate *c = appstate_candidate(state, (size_t)me->index);
     size_t positions[QUERY_CAP];
     int pos_count = 0;
-    if (fctx && state->query.len > 0) {
+    if (state->query.len > 0) {
       pos_count = fuzzy_match_positions_greedy(
           state->query.buf, state->query.len, c->text, c->len,
           positions, QUERY_CAP);

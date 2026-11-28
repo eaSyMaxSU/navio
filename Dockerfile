@@ -7,7 +7,7 @@ COPY src/ src/
 COPY Makefile .
 
 RUN make CC=gcc \
-    CFLAGS="-Wall -Wextra -Wpedantic -Werror -std=gnu11 -O2 -D_GNU_SOURCE -static" \
+    CFLAGS="-Wall -Wextra -Wpedantic -Werror -std=gnu11 -O3 -flto -D_GNU_SOURCE -static" \
     LDFLAGS="-pthread -static" \
     BUILD_DIR=build \
     && strip build/navio

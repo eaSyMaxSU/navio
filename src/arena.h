@@ -3,7 +3,8 @@
 
 #include <stddef.h>
 
-#define ARENA_BLOCK_SIZE (1 << 20)  /* 1 MiB per block */
+#define ARENA_INITIAL_BLOCK_SIZE (16 * 1024) /* 16 KiB initial block */
+#define ARENA_BLOCK_SIZE (1 << 20)           /* 1 MiB subsequent blocks */
 
 typedef struct ArenaBlock {
         char *data;
@@ -21,6 +22,7 @@ typedef struct {
 Arena  arena_create(void);
 char  *arena_alloc(Arena *a, size_t nbytes);
 char  *arena_strdup(Arena *a, const char *s);
+char  *arena_strdup_len(Arena *a, const char *s, size_t len);
 void   arena_destroy(Arena *a);
 
 #endif /* ARENA_H */

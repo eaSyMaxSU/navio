@@ -234,6 +234,83 @@ static void test_query_churn(void) {
   printf("  PASS: test_query_churn\n");
 }
 
+static void test_incremental_multi_char_and_zero_match(void) {
+  AppState s;
+  appstate_init(&s);
+
+  const char *paths[] = {"alpha_beta.c", "alpha_gamma.c", "delta.c"};
+  appstate_add_candidates(&s, paths, 3);
+
+  pthread_t tid;
+  assert(pthread_create(&tid, NULL, scorer_thread_fn, &s) == 0);
+
+  unsigned int v = set_query(&s, "a");
+  wait_until_scored(&s, v);
+  scorer_consume_results(&s);
+  assert(s.match_count == 3);
+
+  /* Jump +3 chars at once while staying a prefix extension. */
+  v = set_query(&s, "alph");
+  wait_until_scored(&s, v);
+  scorer_consume_results(&s);
+  assert(s.match_count == 2);
+
+  /* Transition to zero matches, then extend further. */
+  v = set_query(&s, "alphz");
+  wait_until_scored(&s, v);
+  scorer_consume_results(&s);
+  assert(s.match_count == 0);
+
+  v = set_query(&s, "alphzz");
+  wait_until_scored(&s, v);
+  scorer_consume_results(&s);
+  assert(s.match_count == 0);
+
+  /* Backspacing back to a matching query recovers results. */
+  v = set_query(&s, "alph");
+  wait_until_scored(&s, v);
+  scorer_consume_results(&s);
+  assert(s.match_count == 2);
+
+  stop_scorer(&s, tid);
+  appstate_destroy(&s);
+  printf("  PASS: test_incremental_multi_char_and_zero_match\n");
+}
+
+static void test_large_varied_scores_ranking(void) {
+  AppState s;
+  appstate_init(&s);
+
+  for (int i = 0; i < 6000; i++) {
+    const char *p = (i % 100 == 0) ? "main.c"
+                    : (i % 10 == 0) ? "src/main.c"
+                                    : "xxmxxaxxixxn.c";
+    appstate_add_candidates(&s, &p, 1);
+  }
+
+  pthread_t tid;
+  assert(pthread_create(&tid, NULL, scorer_thread_fn, &s) == 0);
+
+  unsigned int v = set_query(&s, "main");
+  wait_until_scored(&s, v);
+  scorer_consume_results(&s);
+
+  assert(s.match_count == 6000);
+  /* Top 4096 must be strictly ordered by descending score, ascending index. */
+  for (size_t i = 1; i < 4096; i++) {
+    assert(s.matches[i - 1].score > s.matches[i].score ||
+           (s.matches[i - 1].score == s.matches[i].score &&
+            s.matches[i - 1].index < s.matches[i].index));
+  }
+  /* First 60 matches must be the exact "main.c" entries at 0, 100, 200... */
+  for (int k = 0; k < 60; k++)
+    assert(s.matches[k].index == k * 100);
+
+  stop_scorer(&s, tid);
+  appstate_destroy(&s);
+  printf("  PASS: test_large_varied_scores_ranking\n");
+}
+
 int main(void) {
   printf("=== Scorer Tests ===\n");
   test_empty_query_returns_all();
@@ -243,6 +320,8 @@ int main(void) {
   test_large_equal_scores_keep_top_window_ordered();
   test_incremental_narrowing();
   test_query_churn();
+  test_incremental_multi_char_and_zero_match();
+  test_large_varied_scores_ranking();
   printf("All scorer tests passed.\n");
   return 0;
 }

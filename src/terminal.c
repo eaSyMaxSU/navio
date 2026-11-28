@@ -12,12 +12,23 @@ static struct termios original_termios;
 static volatile sig_atomic_t raw_mode_enabled = 0;
 static volatile sig_atomic_t resize_flag = 0;
 static volatile sig_atomic_t inline_active = 0;
+static volatile sig_atomic_t wakeup_fd = -1;
 static int atexit_registered = 0;
 
 static void sigwinch_handler(int sig) {
   (void)sig;
+  int saved_errno = errno;
   resize_flag = 1;
+  int fd = (int)wakeup_fd;
+  if (fd >= 0) {
+    char b = 1;
+    ssize_t unused = write(fd, &b, 1);
+    (void)unused;
+  }
+  errno = saved_errno;
 }
+
+void terminal_set_wakeup_fd(int fd) { wakeup_fd = (sig_atomic_t)fd; }
 
 static int retry_tcsetattr(int fd, int when, const struct termios *tio) {
   int r;

@@ -1,5 +1,5 @@
 CC       ?= cc
-CFLAGS    = -Wall -Wextra -Wpedantic -Werror -std=gnu11 -O2
+CFLAGS    = -Wall -Wextra -Wpedantic -Werror -std=gnu11 -O3 -flto
 CFLAGS   += -D_GNU_SOURCE
 CFLAGS   += -MMD -MP
 LDFLAGS   = -pthread
