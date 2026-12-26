@@ -14,9 +14,10 @@ navio_project() {
 navio_history() {
     local selected
 
-    if [[ -z "${NAVIO_HIST_PIPE:-}" && -n "${HISTFILE:-}" && -f "$HISTFILE" && -r "$HISTFILE" ]]; then
-        builtin history -a 2>/dev/null || true
-        selected="$(command navio -hist "$HISTFILE")" || return $?
+    if [[ -z "${NAVIO_HIST_PIPE:-}" && -n "${HISTFILE:-}" && -f "$HISTFILE" && -r "$HISTFILE" && -w "$HISTFILE" ]] &&
+       builtin history -a 2>/dev/null; then
+        # Bash only uses timestamps as multiline delimiters with HISTTIMEFORMAT set.
+        selected="$(NAVIO_HIST_FORMAT=bash${HISTTIMEFORMAT+-timed} command navio -hist "$HISTFILE")" || return $?
     else
         selected="$(builtin fc -lnr 1 | command navio -hist)" || return $?
     fi

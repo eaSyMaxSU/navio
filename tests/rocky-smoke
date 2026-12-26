@@ -37,6 +37,7 @@ keys() {
   case $1 in
     pipe) printf '\016\r' ;; # Ctrl-N, Enter
     directory) printf '\r' ;;
+    history-file) printf 'needle\r' ;;
     cancel) printf '\033' ;;
     history)
       printf '\r'
@@ -46,7 +47,7 @@ keys() {
   esac
 }
 
-for check in pipe directory cancel history; do
+for check in pipe directory cancel history-file history; do
   echo "Testing $check"
   export check
   : >transcript
@@ -67,6 +68,12 @@ for check in pipe directory cancel history; do
         status=0
         result=$(printf "foo\n" | navio) || status=$?
         [[ $status == 1 && -z $result ]]
+        ;;
+      history-file)
+        # Exercise asynchronous scoring on the baseline CPU, not just the UI.
+        { echo "echo needle"; seq 12000; } >history-file
+        result=$(navio -hist history-file)
+        [[ $result == "echo needle" ]]
         ;;
       history)
         bash --noprofile --rcfile /suite/rocky-bashrc -i

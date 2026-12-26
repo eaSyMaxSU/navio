@@ -62,16 +62,18 @@ Candidate ingestion completes before entering raw mode, producing an immutable
 
 - **Storage layout**: Flat contiguous byte buffer (`data`, padded with 16 zero
   bytes for safe unaligned SIMD loads) plus packed `u64` spans
-  `(offset << 16) | len` (`len <= 4095`).
+  `(offset << 16) | len` (`len <= 4095` for scoring). A sparse map stores the
+  full lengths of longer history entries for deduplication and selection.
 - **Plain stdin ingestion**: Reads into a pre-sized buffer with a zero-copy
   clean-LF fast path; falls back to compaction on CR, empty lines, or lines
   exceeding 4095 bytes (reporting truncation on stderr).
 - **History ingestion (`-hist`)**: Reads the file with `fstat` + pre-sized
   `read` (no `mmap`, avoiding `SIGBUS` on concurrent writes/truncation),
-  parses Bash `#<epoch>`, Zsh `: <epoch>:<dur>;` (with `\` continuations), and
-  tcsh `#+<epoch>` timestamps, trims leading spaces/tabs, and deduplicates via
-  open-addressed FNV-1a hashing with exact byte verification. The temporary
-  hash table is released before entering the UI.
+  groups timestamped Bash commands by `#<epoch>`, decodes Zsh `: <epoch>:<dur>;`
+  headers, continuations and Meta escapes, and skips tcsh `#+<epoch>` timestamps.
+  Bash and Zsh pass `NAVIO_HIST_FORMAT` to disambiguate unmarked files. Both
+  file and pipe modes trim leading spaces/tabs and deduplicate via an open-addressed
+  wyhash table with exact byte verification, released before entering the UI.
 - **Directory ingestion (`-dir`)**: Streams entries with a 128 KiB `DirCursor`
   (`getdents64`), accepting `DT_DIR` directly and resolving `DT_LNK` /
   `DT_UNKNOWN` via `statx(..., AT_STATX_DONT_SYNC | AT_NO_AUTOMOUNT, STATX_TYPE)`
@@ -138,14 +140,15 @@ characters, minus gap penalties.
   changes directory safely (`CDPATH= builtin cd -- "${root%/}/$selected"` in
   Bash/Zsh; `:q`-quoted `cd --` in `tcsh`).
 - **Bash 4+ (`scripts/navio.bash`)**: Binds `Ctrl-R` via `bind -x`. When
-  `$HISTFILE` is readable and `NAVIO_HIST_PIPE` is unset, flushes new session
-  commands in O(1) via `builtin history -a` and invokes `navio -hist "$HISTFILE"`;
-  otherwise falls back to `builtin fc -lnr 1 | command navio -hist` (no `sed`).
+  `$HISTFILE` is readable and writable and `NAVIO_HIST_PIPE` is unset, flushes
+  new commands via `builtin history -a` and invokes `navio -hist "$HISTFILE"`.
+  Otherwise, or if the flush fails, uses `builtin fc -lnr 1 | command navio -hist`.
   Assigns selection to `READLINE_LINE` without executing.
 - **Zsh (`scripts/navio.zsh`)**: Registers `navio_history` as a ZLE widget
   bound to `Ctrl-R` and enables `inc_append_history` in interactive shells
   (unless `share_history` or `inc_append_history_time` is already set) so
-  `$HISTFILE` stays current without `fc -AI` rewrite overhead. Assigns to
+  `$HISTFILE` stays current without `fc -AI` rewrite overhead. Uses `fc` for
+  missing, unreadable or read-only files. Assigns to
   `BUFFER` or queues with `print -z` via `nh`.
 - **csh / tcsh (`scripts/navio.csh`)**: Provides `pj` and `nh` aliases. `nh`
   reads `$histfile` (default `~/.history`) directly with `navio -hist`

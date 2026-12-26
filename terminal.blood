@@ -40,7 +40,7 @@ priv fn edit(mut q: Vec<u8>, key: u8) -> bool {
     if key == 21 { q.clear() }
     if key == 23 {
         let end = n
-        while end > 0 && q[end - 1] == ' ' { end -= 1 }
+        while end > 0 && (q[end - 1] == ' ' || q[end - 1] == '/') { end -= 1 }
         while end > 0 && q[end - 1] != ' ' && q[end - 1] != '/' { end -= 1 }
         q.truncate(end)
     }

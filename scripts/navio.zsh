@@ -14,8 +14,9 @@ navio_project() {
 navio_history() {
     local selected
 
-    if [[ -z "${NAVIO_HIST_PIPE:-}" && -n "${HISTFILE:-}" && -f "$HISTFILE" && -r "$HISTFILE" ]]; then
-        selected="$(command navio -hist "$HISTFILE")" || return $?
+    if [[ -z "${NAVIO_HIST_PIPE:-}" && -n "${HISTFILE:-}" && -f "$HISTFILE" && -r "$HISTFILE" && -w "$HISTFILE" ]]; then
+        # Without EXTENDED_HISTORY the file has no Zsh format marker.
+        selected="$(NAVIO_HIST_FORMAT=zsh command navio -hist "$HISTFILE")" || return $?
     else
         selected="$(builtin fc -lnr 1 | command navio -hist)" || return $?
     fi

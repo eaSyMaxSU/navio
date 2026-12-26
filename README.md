@@ -72,8 +72,14 @@ avoid unnecessary NFS revalidation and autofs triggers.
 History mode (`-hist [file]`) reads Bash (`#<epoch>`), Zsh (`: <epoch>:<dur>;`
 with `\` continuations), and csh/tcsh (`#+<epoch>`) files directly in
 newest-first order, strips leading spaces/tabs, and deduplicates keeping the
-most recent occurrence. With no file argument it trims and deduplicates piped
-stdin directly (eliminating external `sed`).
+most recent occurrence. It restores embedded newlines in timestamped Bash
+history and decodes Zsh history escapes. For Zsh files without timestamps,
+use the Zsh integration or `NAVIO_HIST_FORMAT=zsh navio -hist "$HISTFILE"`.
+With no file argument, `-hist` treats each piped line as a separate command.
+
+History search scores the first 4095 bytes of each command, but deduplication
+and selection use the complete command. Plain input without `-hist` truncates
+lines longer than 4095 bytes and prints a warning.
 
 ## Shell Setup
 
@@ -85,8 +91,9 @@ export NAVIO_PROJECT_ROOT=/path/to/projects
 
 By default, the shell integrations read `$HISTFILE` / `$histfile` directly via
 `navio -hist` for lowest latency, falling back to an in-memory pipe when the
-history file is unset or unreadable. Set `NAVIO_HIST_PIPE=1` to force the
-in-memory pipe (useful when `$HOME` is on slow NFS).
+history file is unset or unreadable. Bash and Zsh also fall back when the file
+is read-only, as does Bash if `history -a` fails. Set `NAVIO_HIST_PIPE=1` to
+force the in-memory pipe (useful when `$HOME` is on slow NFS).
 
 ### Bash 4+
 

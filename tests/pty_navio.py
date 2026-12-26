@@ -137,6 +137,8 @@ def keyboard(binary):
         t.frame([b'beta/wrong', b'No matches'])
         t.send(b'\027')
         assert b'\033[1m' in t.frame([b'beta/', b'beta/test'])
+        t.send(b'\027alpha')
+        t.frame([b'alpha', b'alpha'])
         t.send(b'\025')
         t.frame([b'search', b'alpha', b'beta/test'])
         t.send(b'xyz')
@@ -193,6 +195,7 @@ def candidates(binary, root):
 def history_mode(binary, root):
     hist = root / 'mixed.history'
     hist.write_bytes(
+        b': 1700000000:0;echo first\n'
         b'#1700000001\n'
         b'  echo first\n'
         b'#+1700000002\n'
@@ -209,6 +212,31 @@ def history_mode(binary, root):
         t.frame([b'search', b'alpha', b'beta'])
         t.finish(b'\016\r', 0, (b'beta\n',))
 
+    # Commands can share the entire scoring window without being duplicates.
+    prefix = b'x' * 4095
+    with Session(binary, prefix + b'A\n' + prefix + b'B\n', history=True) as t:
+        t.frame()
+        t.finish(b'\016\r', 0, (prefix + b'B\n',))
+
+    hist.write_bytes(b'echo literal\\\\\necho next\n')
+    with Session(binary, history=hist) as t:
+        t.frame([b'search', b'echo next', b'echo literal\\\\'])
+        t.finish(b'\r', 0, (b'echo next\n',))
+
+    for nl in (b'\n', b'\r\n'):
+        hist.write_bytes(b'#1700000001\nold\n#1700000002\nprintf "one\ntwo"\n'.replace(b'\n', nl))
+        with Session(binary, history=hist) as t:
+            t.frame([b'search', b'printf "one two"', b'old'])
+            t.finish(b'\r', 0, (b'printf "one\ntwo"\n',))
+
+    # Let Zsh encode both embedded newlines and its internal Meta bytes.
+    command = 'echo 你好\\\necho next\n#123'.encode()
+    subprocess.run(['zsh', '-fi', '-c', 'SAVEHIST=10; setopt extended_history; '
+                    'print -sr -- "$2"; fc -W "$1"', 'zsh', hist, command], check=True)
+    with Session(binary, history=hist) as t:
+        t.frame()
+        t.finish(b'\r', 0, (command + b'\n',))
+
     proc = subprocess.run([binary, '-hist', str(root / 'no_such_history')],
                           stdin=subprocess.DEVNULL, capture_output=True)
     assert proc.returncode == 2 and b'cannot read history' in proc.stderr, (proc.returncode, proc.stderr)
@@ -223,6 +251,12 @@ def integration(binary, home, name):
     prompt = b'navio-test> '
     env = dict(HOME=str(home), PATH=f'{home}:{os.environ["PATH"]}', TERM='xterm',
                PS1=prompt.decode(), LC_ALL='C', INPUTRC='/dev/null')
+    # A readable but unwritable file cannot contain the new session entry.
+    stale = home / 'stale'
+    stale.write_bytes(b'old command\n')
+    stale.chmod(0o444)
+    if not os.access(stale, os.W_OK):
+        env['HISTFILE'] = str(stale)
     bash = name == 'bash'
     shell = ['bash', '--norc', '--noprofile', '-i'] if bash else ['zsh', '-fi']
     with Session(binary, shell=shell, env=env) as t:
@@ -252,7 +286,21 @@ def integration(binary, home, name):
                     t.send(b'fc -p; fc -R seed\r')
                     t.until(prompt)
             assert not (home / 'ran').exists(), 'selection executed automatically'
-        t.send(b'pj\r')
+
+        # A literal command that looks like a Zsh header. Only plain Zsh
+        # escapes the colon; the two shell widgets should show the same text.
+        saved = b': 123:0;echo stored'
+        (home / 'saved').write_bytes((b'' if bash else b'\\') + saved + b'\n')
+        t.send(b'HISTFILE=$HOME/saved\r')
+        t.until(prompt)
+        t.send(b'\022')
+        t.frame()
+        t.send(b'123:0;')
+        t.frame([b'123:0;', saved])
+        t.send(b'\r')
+        t.until(b'\0338')
+        t.until(saved)
+        t.send(b'\025pj\r')
         t.frame([b'search', b'project space'])
         t.send(b'\r')
         t.until(prompt)
