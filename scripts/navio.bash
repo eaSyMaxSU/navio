@@ -6,21 +6,20 @@ navio_project() {
     local root="${NAVIO_PROJECT_ROOT:-$HOME/proj}"
     local selected
 
-    if [[ ! -d "$root" ]]; then
-        printf 'navio: project root is not a directory: %s\n' "$root" >&2
-        return 2
-    fi
-
     selected="$(command navio -dir "$root")" || return $?
     [[ -n "$selected" ]] || return 1
-    builtin cd -- "$root/$selected"
+    CDPATH= builtin cd -- "${root%/}/$selected"
 }
 
 navio_history() {
     local selected
 
-    # fc -ln still prefixes a tab (or spaces) even with -n.
-    selected="$(builtin fc -lnr 1 | command sed 's/^[[:space:]]*//' | command navio)" || return $?
+    if [[ -z "${NAVIO_HIST_PIPE:-}" && -n "${HISTFILE:-}" && -f "$HISTFILE" && -r "$HISTFILE" ]]; then
+        builtin history -a 2>/dev/null || true
+        selected="$(command navio -hist "$HISTFILE")" || return $?
+    else
+        selected="$(builtin fc -lnr 1 | command navio -hist)" || return $?
+    fi
     [[ -n "$selected" ]] || return 1
 
     if [[ ${NAVIO_READLINE_WIDGET:-0} == 1 ]]; then

@@ -1,6 +1,6 @@
 namespace navio
 
-priv const USAGE: str = "Usage: navio -dir <path>\n       command | navio\n\nOptions:\n  -dir <path>  Fuzzy find directories at <path> (single level)\n  -h, --help   Show this help message\n"
+priv const USAGE: str = "Usage: navio -dir <path>\n       navio -hist [file]\n       command | navio\n\nOptions:\n  -dir <path>   Fuzzy find directories at <path> (single level)\n  -hist [file]  Fuzzy find deduplicated shell history (file or stdin)\n  -h, --help    Show this help message\n"
 
 priv fn usage_error(message: str) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.eprintln("navio: ${message}")
@@ -8,32 +8,54 @@ priv fn usage_error(message: str) -> u8 needs { std.sys.Stdio } fails { std.sys.
     2
 }
 
+priv fn arg_display(b: [u8]) -> str {
+    std.text.from_utf8_lossy(b)
+}
+
 priv fn run() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty, std.sys.Threads, std.sys.Signals, std.os.Libc, Wake }
     fails { std.sys.IoError, Interrupted } {
-    let args = std.os.args()
+    let args = std.os.args_bytes()
     let items = if args.is_empty() {
         if std.sys.Stdio.is_tty(0) { return usage_error("expected piped candidates or -dir <path>")? }
         history()?
     } else {
-        if args.len() == 1 && (args[0] == "-h" || args[0] == "--help") {
+        let a0 = args[0].view_of()
+        if args.len() == 1 && (std.slice.eq(a0, "-h") || std.slice.eq(a0, "--help")) {
             std.sys.Stdio.write_out(USAGE)?
             return 0
         }
-        if args[0] != "-dir" { return usage_error("unknown argument '${args[0]}'")? }
-        if args.len() == 1 { return usage_error("-dir requires a path argument")? }
-        if args.len() > 2 { return usage_error("unexpected argument '${args[2]}'")? }
-        let root = std.os.args_bytes()
-        let path = root[1].view_of()
-        try { directories(path)? } catch {
-            std.os.Errno { .. } => {
-                let why = try {
-                    if std.sys.stat_meta(std.os.stat_bytes(path)?).kind == .Dir {
-                        "cannot open directory '${args[1]}'"
-                    } else { "'${args[1]}' is not a directory" }
-                } catch { std.os.Errno { .. } => "cannot stat '${args[1]}'" }
-                std.sys.Stdio.eprintln("navio: ${why}")
-                return 2
-            },
+        if std.slice.eq(a0, "-hist") {
+            if args.len() > 2 { return usage_error("unexpected argument '${arg_display(args[2].view_of())}'")? }
+            if args.len() == 1 {
+                if std.sys.Stdio.is_tty(0) { return usage_error("expected piped history or -hist <file>")? }
+                history_pipe()?
+            } else {
+                let path = args[1].view_of()
+                try { history_file(path)? } catch {
+                    std.os.Errno { code } => {
+                        std.sys.Stdio.eprintln("navio: cannot read history '${arg_display(path)}': errno ${code}")
+                        return 2
+                    },
+                }
+            }
+        } else if std.slice.eq(a0, "-dir") {
+            if args.len() == 1 { return usage_error("-dir requires a path argument")? }
+            if args.len() > 2 { return usage_error("unexpected argument '${arg_display(args[2].view_of())}'")? }
+            let path = args[1].view_of()
+            try { directories(path)? } catch {
+                std.os.Errno { .. } => {
+                    let name = arg_display(path)
+                    let why = try {
+                        if std.sys.stat_meta(std.os.stat_bytes(path)?).kind == .Dir {
+                            "cannot open directory '${name}'"
+                        } else { "'${name}' is not a directory" }
+                    } catch { std.os.Errno { .. } => "cannot stat '${name}'" }
+                    std.sys.Stdio.eprintln("navio: ${why}")
+                    return 2
+                },
+            }
+        } else {
+            return usage_error("unknown argument '${arg_display(a0)}'")?
         }
     }
     let total = item_count(items)
@@ -56,7 +78,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty,
     provide { std.os.Libc, Wake } {
         try { run()? } catch {
             Interrupted { signal } => {
-                // Re-raise only after joining the worker and restoring the tty.
                 try { std.sys.Process.kill(std.sys.Process.pid().to_u64(), signal)? }
                 catch { std.os.Errno { code } => std.sys.Stdio.eprintln("navio: cannot re-raise signal ${signal}: errno ${code}") }
                 128 + signal.to_u8()

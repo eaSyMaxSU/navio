@@ -1,6 +1,5 @@
 namespace navio
 
-// Pair Blood's POSIX resize/wait loop with its signal-safe raw-mode owner.
 priv layer Terminal: std.os.TermExitBridge, std.os.TermWaitBridge needs { std.os.Libc } {
     fn enter_raw(input: i32, output: i32) -> i32 { std.os.term_exit_enter_raw(input, output) }
     fn abort_enter() -> i32 { std.os.term_exit_abort_enter() }
@@ -17,18 +16,13 @@ priv layer Terminal: std.os.TermExitBridge, std.os.TermWaitBridge needs { std.os
 @derive(Copy)
 priv enum Escape { Plain, Esc, Csi, Params }
 
-// Keep partial CSI sequences across reads. A bare Escape times out after 50ms.
+@derive(Copy)
+priv struct Interrupted { priv signal: i32 }
+
 priv fn decode(mut state: Escape, c: u8) -> u8 {
     match state {
-        .Plain => {
-            if c == 27 { state = .Esc; return 0 }
-            c
-        },
-        .Esc => {
-            if c != '[' { return 3 }
-            state = .Csi
-            0
-        },
+        .Plain => { if c == 27 { state = .Esc; return 0 }; c },
+        .Esc => { if c != '[' { return 3 }; state = .Csi; 0 },
         .Csi | .Params => {
             if c < 64 || c > 126 { state = .Params; return 0 }
             let arrow = state is .Csi
@@ -38,6 +32,7 @@ priv fn decode(mut state: Escape, c: u8) -> u8 {
     }
 }
 
+@overflow(wrap)
 priv fn edit(mut q: Vec<u8>, key: u8) -> bool {
     let n = q.len()
     if key >= 32 && key <= 126 && n < 255 { q.push(key) }
@@ -52,11 +47,35 @@ priv fn edit(mut q: Vec<u8>, key: u8) -> bool {
     q.len() != n
 }
 
-@derive(Copy)
-priv struct Interrupted { priv signal: i32 }
+@overflow(wrap)
+priv fn apply_nav(mut v: View, delta: i64) {
+    let n = match_count(v)
+    if n > 0 {
+        let next = v.selected.to_i64() + delta % n.to_i64() + n.to_i64()
+        v.selected = next.to_u64() % n
+        let visible = std.num.max(v.height, 2) - 1
+        v.offset = std.num.min(v.offset, v.selected)
+        if v.selected >= v.offset + visible { v.offset = v.selected + 1 - visible }
+    }
+}
 
-priv fn interact(tty: std.os.Fd, owner: i32, signals: std.sys.SignalWatcher, items: std.sync.Shared<Items>, mut v: View,
-                 requests: std.sync.Sink<Query>, results: std.sync.Channel<Matches>) -> Option<u64>
+priv fn wait_tty(input: i32, signal_fd: i32, fd: i32, owner: i32, timeout: i64,
+                 signals: std.sys.SignalWatcher) -> i32
+    needs { std.os.Libc, std.os.TermWaitBridge, std.sys.Signals } fails { std.sys.IoError, Interrupted } {
+    let ready = loop {
+        let ev = std.os.term_wait_ex_for(input, signal_fd, fd, owner, timeout)
+        if ev != -std.os.EINTR { break ev }
+    }
+    if ready < 0 { fail std.sys.io_of(-ready, "terminal wait") }
+    if (ready & 8) != 0 && std.sys.Signals.try_recv(signals)? is .Some(sig) {
+        fail Interrupted { signal: sig.number() }
+    }
+    ready
+}
+
+@overflow(wrap)
+priv fn interact_sync(tty: std.os.Fd, owner: i32, signals: std.sys.SignalWatcher,
+                      items: std.sync.Shared<Items>, mut v: View, mut frame_buf: std.bytes.Bytes) -> Option<u64>
     needs { std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
     fails { std.sys.IoError, Interrupted } {
     let signal_fd = match std.sys.Signals.poll_fd(signals) {
@@ -64,47 +83,94 @@ priv fn interact(tty: std.os.Fd, owner: i32, signals: std.sys.SignalWatcher, ite
         .None => fail std.sys.io_of(std.os.EIO, "signal watcher"),
     }
     let fd = tty.borrow().raw_fd()
-    // Darwin kqueue reports /dev/tty readable even when read returns EAGAIN.
-    // Watch the terminal device itself, still reading keys through /dev/tty.
-    let watch = if std.os.target() is .MacOs { owner } else { fd }
-    let escape = Escape.Plain
-    let accept = false
-    let delta = 0i64
+    let st = SyncScorer {}
+    let dummy_gen = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move dummy_gen)
+    let escape = Escape.Plain; let dirty = false
     loop {
-        if v.version == v.matches.version {
-            let n = match_count(v)
-            if n > 0 {
-                let next = v.selected.to_i64() + delta % n.to_i64() + n.to_i64()
-                v.selected = next.to_u64() % n
-                let visible = std.num.max(v.height, 2) - 1
-                v.offset = std.num.min(v.offset, v.selected)
-                if v.selected >= v.offset + visible { v.offset = v.selected + 1 - visible }
-                if accept { return .Some(index_at(v, v.selected)) }
-            }
-            if accept { return .None }
-            delta = 0
+        if dirty {
+            items.with(|pool: Items| { render_into(pool, v, mut frame_buf) })
+            std.sys.Stdio.write_err_bytes_no_sigpipe(frame_buf.view_of())?
+            dirty = false
         }
-        let buf = items.with(|pool: Items| -> std.bytes.Bytes { frame(pool, v) })
-        std.sys.Stdio.write_err_bytes_no_sigpipe(buf.view_of())?
         let timeout = if escape is .Plain { -1i64 } else { 50000000i64 }
-        // SIGWINCH can interrupt poll before the resize pipe is drained.
-        let ready = loop {
-            let input = if accept { -1i32 } else { watch }
-            let events = std.os.term_wait_ex_for(input, signal_fd, fd, owner, timeout)
-            if events != -std.os.EINTR { break events }
-        }
-        if ready < 0 { fail std.sys.io_of(-ready, "terminal wait") }
-        if (ready & 8) != 0 && std.sys.Signals.try_recv(signals)? is .Some(sig) {
-            fail Interrupted { signal: sig.number() }
-        }
+        let ready = wait_tty(fd, signal_fd, fd, owner, timeout, signals)?
         if ready == 0 {
             if escape is .Esc { return .None }
             escape = .Plain
         }
-        if (ready & 2) != 0 { resize(mut v, std.sys.Tty.winsize(tty)?) }
+        if (ready & 2) != 0 { resize(mut v, std.sys.Tty.winsize(tty)?); apply_nav(mut v, 0); dirty = true }
+        if (ready & 1) == 0 { continue }
+        let keys: [u8; 256] = [0; 256]
+        let got = std.os.term_read_once(fd, mut keys)
+        if got == -std.os.EINTR.to_i64() || got == -std.os.EAGAIN.to_i64() { continue }
+        if got <= 0 { return .None }
+        let changed = false; let delta = 0i64; let accept = false
+        for i in 0..got.to_u64() {
+            let key = decode(mut escape, keys[i])
+            if key == 3 { return .None }
+            if key is 10 | 13 { accept = true; break }
+            if key == 14 { delta += 1 }
+            if key == 16 { delta -= 1 }
+            if edit(mut v.query, key) { changed = true; delta = 0 }
+        }
+        if changed {
+            v.version += 1; v.selected = 0; v.offset = 0
+            if v.query.is_empty() {
+                v.matches.version = v.version; v.matches.indices.clear()
+            } else {
+                let qv = v.query.view_of(); let ver = v.version
+                v.matches = items.with(|pool: Items| -> Matches { search_sync(pool, qv, ver, dummy_gen, mut st) })
+            }
+            dirty = true
+        }
+        if delta != 0 { apply_nav(mut v, delta); dirty = true }
+        if accept { let n = match_count(v); return if n > 0 { .Some(index_at(v, v.selected)) } else { .None } }
+    }
+}
+
+@overflow(wrap)
+priv fn interact_async(tty: std.os.Fd, owner: i32, signals: std.sys.SignalWatcher,
+                       items: std.sync.Shared<Items>, gen: std.sync.Shared<std.sync.Atomic<u64>>,
+                       mut v: View, requests: std.sync.Sink<Query>,
+                       results: std.sync.Channel<Matches>, mut frame_buf: std.bytes.Bytes) -> Option<u64>
+    needs { std.os.Libc, std.os.TermExitBridge, std.os.TermWaitBridge, std.sys.Tty, std.sys.Stdio, std.sys.Signals }
+    fails { std.sys.IoError, Interrupted } {
+    let signal_fd = match std.sys.Signals.poll_fd(signals) {
+        .Some(f) => f.raw_fd(),
+        .None => fail std.sys.io_of(std.os.EIO, "signal watcher"),
+    }
+    let fd = tty.borrow().raw_fd()
+    let escape = Escape.Plain; let accept = false; let delta = 0i64
+    let dirty = false; let pending_echo = false
+    loop {
+        if v.version == v.matches.version {
+            if delta != 0 { apply_nav(mut v, delta); dirty = true; delta = 0 }
+            if accept { let n = match_count(v); return if n > 0 { .Some(index_at(v, v.selected)) } else { .None } }
+        }
+        if dirty {
+            items.with(|pool: Items| { render_into(pool, v, mut frame_buf) })
+            std.sys.Stdio.write_err_bytes_no_sigpipe(frame_buf.view_of())?
+            dirty = false; pending_echo = false
+        }
+        let timeout = if !(escape is .Plain) { 50000000i64 }
+            else if pending_echo && v.version != v.matches.version { 3000000i64 }
+            else { -1i64 }
+        let input = if accept { -1i32 } else { fd }
+        let ready = wait_tty(input, signal_fd, fd, owner, timeout, signals)?
+        if ready == 0 {
+            if escape is .Esc { return .None }
+            if !(escape is .Plain) { escape = .Plain }
+            else if pending_echo { pending_echo = false; dirty = true }
+        }
+        if (ready & 2) != 0 {
+            resize(mut v, std.sys.Tty.winsize(tty)?)
+            if v.version == v.matches.version { apply_nav(mut v, 0) }
+            dirty = true
+        }
         if (ready & 4) != 0 {
             while results.try_recv() is .Ok(batch) {
-                if batch.version == v.version { v.matches = move batch }
+                if batch.version == v.version { v.matches = move batch; dirty = true; pending_echo = false }
             }
         }
         if (ready & 1) == 0 || accept { continue }
@@ -122,11 +188,17 @@ priv fn interact(tty: std.os.Fd, owner: i32, signals: std.sys.SignalWatcher, ite
             if edit(mut v.query, key) { changed = true; delta = 0 }
         }
         if changed {
-            v.version += 1
-            v.selected = 0
-            v.offset = 0
-            let q = Query { version: v.version, text: v.query.clone() }
-            if requests.send(move q).is_err() { fail std.sys.io_of(std.os.EIO, "scorer") }
+            v.version += 1; v.selected = 0; v.offset = 0
+            let ver = v.version
+            gen.with(|a: std.sync.Atomic<u64>| { a.store(ver, std.sync.Ordering.Relaxed) })
+            if v.query.is_empty() {
+                v.matches.version = ver; v.matches.indices.clear(); dirty = true; pending_echo = false
+            } else {
+                if requests.send(Query { version: ver, text: v.query.clone() }).is_err() {
+                    fail std.sys.io_of(std.os.EIO, "scorer")
+                }
+                pending_echo = true
+            }
         }
     }
 }
@@ -142,32 +214,44 @@ priv fn select_item(items: std.sync.Shared<Items>, total: u64) -> Option<u64>
     let owner = if std.sys.Stdio.is_tty(2) { 2i32 } else { fd }
     let v = View { total }
     resize(mut v, std.sys.Tty.winsize(tty)?)
+    let frame_buf = std.bytes.Bytes.with_capacity(1024)
     provide { Terminal } {
         let rc = std.os.term_enter(fd, owner)
         if rc != 0 { fail std.sys.io_of(-rc, "/dev/tty") }
-        defer {
-            let _ = std.os.term_leave(fd)
-            let _ = std.os.term_exit_finish_for(owner, 1)
-        }
+        defer { let _ = std.os.term_leave(fd); let _ = std.os.term_exit_finish_for(owner, 1) }
         let begin = std.bytes.Bytes.new()
         for _ in 0..v.height { begin.push_byte('\n') }
-        begin.push_str("\x1b[${v.height}A\x1b7\x1b[B\r")
+        begin.push_str("\x1b["); begin.push_u64(v.height); begin.push_str("A\x1b7\x1b[B\r")
         let clear = "\x1b8\x1b[B\r\x1b[0m\x1b[J\x1b8\x1b[?25h"
         let err = std.os.term_exit_step_for(owner, 1, begin.view_of(), clear)
         if err != 0 { fail std.sys.io_of(err, "/dev/tty") }
+
+        items.with(|pool: Items| { render_into(pool, v, mut frame_buf) })
+        std.sys.Stdio.write_err_bytes_no_sigpipe(frame_buf.view_of())?
+
+        if total < PARALLEL_THRESHOLD {
+            return interact_sync(tty, owner, signals, items, mut v, mut frame_buf)?
+        }
+
         let (wake, status) = std.os.term_wake_open()
         if status != 0 { fail std.sys.io_of(-status, "wake") }
         defer { let _ = std.os.term_wake_close() }
+        let gen = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move gen)
         let inbox = std.sync.Channel.unbounded<Query>()
         let requests = inbox.sink()
         defer requests.release()
         let results = std.sync.Channel.unbounded<Matches>()
         defer results.release()
-        let thread = spawn_worker(Worker { items: items.share(), inbox: move inbox, out: results.sink(), wake })?
+        let thread = spawn_worker(Worker {
+            items: items.share(), gen: gen.share(),
+            inbox: move inbox, out: results.sink(), wake, ncpus: std.os.cpu_count(),
+        })?
         defer {
+            gen.with(|a: std.sync.Atomic<u64>| { a.store(0xFFFFFFFFFFFFFFFFu64, std.sync.Ordering.Relaxed) })
             requests.close()
             let _ = std.sys.Thread.join(move thread)
         }
-        interact(tty, owner, signals, items, mut v, requests, results)?
+        interact_async(tty, owner, signals, items, gen, mut v, requests, results, mut frame_buf)?
     }
 }

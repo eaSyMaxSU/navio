@@ -2,41 +2,50 @@
 
 ## 1. Scope
 
-Navio is a terminal fuzzy selector optimized for two operations:
+Navio is a minimal, high-throughput terminal fuzzy selector written in Blood
+0.0.23 for stock Rocky Linux 9 x86_64 servers. It supports exactly two
+workflows:
 
-1. Select a command from shell history and return it to the editable prompt.
+1. Select a command from shell history (Bash, Zsh, or csh/tcsh).
 2. Select an immediate child directory under a configured project root.
 
-Supported platforms are macOS arm64 and Rocky Linux 9 x86_64. The Linux
-artifact is a static musl binary built with Docker.
+The release artifact is a single static musl x86_64 ELF binary compiled for
+`x86-64-v2` (Nehalem baseline, no AVX2).
 
 ### Goals
 
-- Fast fuzzy filtering for large histories.
-- Correct handling of project directories, directory symlinks, mount points,
-  and bind mounts.
-- No runtime dependencies beyond a POSIX terminal and pthreads.
-- Selected history is editable and is never automatically executed.
-- Small, direct implementation with no unused generic file-finder features.
+- Sub-millisecond interactive fuzzy filtering on 50k–100k shell histories with
+  low peak RSS.
+- Minimal end-to-end `Ctrl-R` / `nh` latency via direct history-file ingestion
+  and deduplication.
+- Fast, NFS/autofs-safe one-level directory scanning including directory
+  symlinks, mount points, and bind mounts.
+- Zero runtime dependencies beyond a Linux POSIX terminal.
+- Selected history is never automatically executed.
 
 ### Non-goals
 
-- Recursive file search.
-- File suffix or dot-entry configuration.
-- csh/tcsh integration.
-- Plugins, previews, networking, or GUI behavior.
-- UTF-8-aware matching. Input and matching are byte-oriented ASCII.
+- Recursive file search or generic file-finder configuration.
+- macOS or non-Linux platform support.
+- Plugins, previews, networking, or full-screen alternate-screen UI.
+- UTF-8-aware fuzzy matching (matching and input are byte-oriented ASCII).
 
 ## 2. Public Interface
 
 ```text
 Usage: navio -dir <path>
+       navio -hist [file]
        command | navio
 ```
 
-`navio -dir <path>` loads immediate child directories. With no arguments,
-stdin must be a pipe containing one candidate per line. A TTY on stdin with no
-`-dir` argument is a usage error.
+- `navio -dir <path>` loads immediate child directories.
+- `navio -hist <file>` reads a Bash, Zsh, or csh/tcsh history file directly,
+  strips format metadata and leading whitespace, reverses to newest-first
+  order, and deduplicates keeping the most recent occurrence.
+- `navio -hist` (with piped stdin) strips leading whitespace and deduplicates
+  reversed piped history.
+- `command | navio` reads plain piped candidates without trimming or
+  deduplication.
 
 Exit codes:
 
@@ -44,168 +53,116 @@ Exit codes:
 |---|---|
 | 0 | A candidate was selected |
 | 1 | Selection was cancelled |
-| 2 | Usage, input, directory, terminal, or allocation error |
+| 2 | Usage, input, history, directory, or terminal error |
 
 ## 3. Execution Model
 
-Candidate ingestion finishes before the interactive UI starts:
+Candidate ingestion completes before entering raw mode, producing an immutable
+`Items` pool shared lock-free (`std.sync.Shared`) between UI and scoring:
 
-```text
-pipe or one-level directory scan
-             |
-             v
-      immutable candidates
-             |
-             v
- main input/render thread <----> asynchronous scorer thread
-```
+- **Storage layout**: Flat contiguous byte buffer (`data`, padded with 16 zero
+  bytes for safe unaligned SIMD loads) plus packed `u64` spans
+  `(offset << 16) | len` (`len <= 4095`).
+- **Plain stdin ingestion**: Reads into a pre-sized buffer with a zero-copy
+  clean-LF fast path; falls back to compaction on CR, empty lines, or lines
+  exceeding 4095 bytes (reporting truncation on stderr).
+- **History ingestion (`-hist`)**: Reads the file with `fstat` + pre-sized
+  `read` (no `mmap`, avoiding `SIGBUS` on concurrent writes/truncation),
+  parses Bash `#<epoch>`, Zsh `: <epoch>:<dur>;` (with `\` continuations), and
+  tcsh `#+<epoch>` timestamps, trims leading spaces/tabs, and deduplicates via
+  open-addressed FNV-1a hashing with exact byte verification. The temporary
+  hash table is released before entering the UI.
+- **Directory ingestion (`-dir`)**: Streams entries with a 128 KiB `DirCursor`
+  (`getdents64`), accepting `DT_DIR` directly and resolving `DT_LNK` /
+  `DT_UNKNOWN` via `statx(..., AT_STATX_DONT_SYNC | AT_NO_AUTOMOUNT, STATX_TYPE)`
+  with `fstatat` fallback. When `>= 256` entries require statting, ephemeral
+  worker threads (up to `min(4, nproc)`) resolve them in parallel and join
+  strictly before signal setup and UI startup.
 
-The candidate pool is immutable while scoring. This removes the need for a
-scanner thread, candidate mutex, scan-progress state, and concurrent-ingestion
-logic. One scorer thread remains because a large shell history can take longer
-than one input frame to rank; query versions prevent stale results from being
-published after rapid typing.
+### Scoring Concurrency
 
-### Pipe ingestion
-
-- Read with `getline()` in batches.
-- Strip trailing CR/LF and ignore empty lines.
-- Cap individual candidates at 4095 bytes and report truncation.
-- Reopen stdin from `/dev/tty` after the input pipe reaches EOF.
-
-### Directory ingestion
-
-- Validate the root with `stat()`, `S_ISDIR()`, and `opendir()` before raw mode.
-- Inspect one directory level with `readdir()` and `fstatat()`.
-- Include normal directories and symlinks whose targets are directories.
-- Include mount points and bind mounts without comparing `st_dev`.
-- Skip hidden names, regular files, non-directory symlinks, and dangling
-  symlinks.
-- Return candidate names relative to the selected root.
-- Do not use creation time or any name-specific inclusion rule.
+- **Small pools (`total < 12,000`)**: Scored synchronously on the main thread
+  (covers virtually all `-dir` roots with zero thread spawn or wake-fd
+  overhead).
+- **Large pools (`total >= 12,000`)**: Signal masks (`SIGTERM`, `SIGQUIT`,
+  `SIGHUP`, `SIGINT`) are opened and the first frame is painted *before*
+  spawning the persistent scorer worker and up to `min(8, nproc)` helper
+  threads, guaranteeing clean `signalfd` delivery and minimal time-to-first-frame.
 
 ## 4. Core Components
 
-| Component | Responsibility |
+| Module | Responsibility |
 |---|---|
-| `arena.c` | Bulk lifetime storage for candidate strings |
-| `args.c` | Parse pipe mode, `-dir`, and help |
-| `fs_scanner.c` | Load immediate project directories |
-| `fuzzy.c` | Score candidates and calculate highlight positions |
-| `scorer.c` | Rank immutable candidates asynchronously |
-| `input.c` | Parse terminal key sequences |
-| `render.c` / `render_buf.c` | Build and emit bounded ANSI frames |
-| `state.c` | Own candidates, query, matches, and scorer synchronization |
-| `terminal.c` | Raw mode, inline window, resize, and restoration |
-| `main.c` | Ingestion, event loop, selection, and cleanup |
+| `main.blood` | CLI parsing (`-dir`, `-hist`, pipe, `-h`), top-level error/signal exit |
+| `candidates.blood` | `Items` pool, plain stdin, `-hist` parser/dedup, `-dir` `statx` scanner |
+| `fuzzy.blood` | `@overflow(wrap)` `std.simd.u8x16` sparse-column DP, `u32` bitmasks, highlight positions |
+| `scorer.blood` | Sync & multi-threaded sharded scoring, lazy `u32` masks, top-256 heap, 12-level bitset prefix stack |
+| `render.blood` | Zero-alloc reusable ANSI frame builder and ASCII sanitization |
+| `terminal.blood` | `TermExitBridge` raw mode, `signalfd`, input coalescing, inline 10-line event loop |
 
-Candidate storage uses fixed-size pointer chunks backed by a string arena.
-Chunks avoid moving existing candidates and allow large histories without a
-single large reallocation.
+## 5. Fuzzy Matching & Scoring
 
-## 5. Fuzzy Matching
+Matching is case-insensitive ASCII ordered-subsequence matching with bonuses
+for word boundaries, consecutive matches, exact case, camelCase, and leading
+characters, minus gap penalties.
 
-Matching is case-insensitive ordered-subsequence matching with ranking bonuses
-for boundaries, consecutive characters, exact case, camel case, and the first
-character. Gap penalties lower weak scattered matches.
-
-The scorer:
-
-- filters the previous result set when one character is appended;
-- checks query versions during long runs and abandons stale work;
-- partially selects and sorts only the best 4096 entries for large result
-  sets;
-- preserves candidate order when scores are equal.
-
-`nav` matches `navio` because all query characters occur in order. `navx`
-does not match it.
+- **SIMD matcher (`fuzzy.blood`)**: Uses `std.simd.u8x16` 16-byte scans with
+  branchless `(b | 0x20)` alpha matching and closed-form gap decay across
+  skipped non-matching columns.
+- **Prefiltering & caching (`scorer.blood`)**:
+  - Compact 32-bit ASCII character presence masks (`400 KiB` per 100k items)
+    built lazily in parallel while idle after initial render.
+  - 12-level shard-local bitset prefix stack for incremental narrowing on
+    typing and O(1) cache restore on Backspace.
+  - Online fixed-256 min-heap (`TopHeap`) instead of full sorting or tail
+    materialization.
+  - O(1) empty-query short-circuit (`Ctrl-U`) without worker round-trip.
+  - Relaxed atomic query-generation counter to abort stale work immediately.
 
 ## 6. Terminal Safety
 
-- Raw mode is restored on normal exit and handled signals.
-- The UI is written to stderr; the selected value alone is written to stdout.
-- The monochrome UI uses a marker-free search field, reverse-video selection,
-  and bold matches, with no result-count footer.
-- Empty states use plain text. Long queries scroll horizontally, candidates
-  retain their tail with an ellipsis, and resize keeps the selection visible.
-- Candidate bytes outside printable ASCII `0x20..0x7e` render as spaces, preventing
-  candidate-supplied terminal escape sequences.
-- Rendering uses a fixed-capacity output buffer and bounded terminal rows.
-- The UI is an inline window, not a full-screen alternate screen: ten lines
-  (search field plus nine matches) open directly below the cursor line,
-  scrolling the screen if needed. Frames use only relative cursor movement.
-  On exit the window is cleared and the cursor returns to its original
-  position, leaving the shell prompt and scrollback intact.
-- `Ctrl-C` and `Esc` cancel without output.
+- Raw mode is restored on normal exit and handled signals via `TermExitBridge`
+  and `signalfd`.
+- UI output goes to stderr; the selected item alone goes to stdout.
+- Inline 10-line monochrome window (plain search field, reverse-video
+  selection, bold matched characters) with a 3 ms result-coalescing grace
+  window to prevent blank-row flicker during fast scoring.
+- Candidate bytes outside printable ASCII `0x20..0x7e` render as spaces;
+  selection outputs the exact original candidate bytes.
+- Exit emits `\033[J`, `\0338`, and `\033[?25h` and restores `termios`.
 
 ## 7. Shell Integrations
 
-### Shared project behavior
+- **Project navigation (`pj` / `navio_project`)**: Reads
+  `${NAVIO_PROJECT_ROOT:-$HOME/proj}`, invokes `navio -dir "$root"`, and
+  changes directory safely (`CDPATH= builtin cd -- "${root%/}/$selected"` in
+  Bash/Zsh; `:q`-quoted `cd --` in `tcsh`).
+- **Bash 4+ (`scripts/navio.bash`)**: Binds `Ctrl-R` via `bind -x`. When
+  `$HISTFILE` is readable and `NAVIO_HIST_PIPE` is unset, flushes new session
+  commands in O(1) via `builtin history -a` and invokes `navio -hist "$HISTFILE"`;
+  otherwise falls back to `builtin fc -lnr 1 | command navio -hist` (no `sed`).
+  Assigns selection to `READLINE_LINE` without executing.
+- **Zsh (`scripts/navio.zsh`)**: Registers `navio_history` as a ZLE widget
+  bound to `Ctrl-R` and enables `inc_append_history` in interactive shells
+  (unless `share_history` or `inc_append_history_time` is already set) so
+  `$HISTFILE` stays current without `fc -AI` rewrite overhead. Assigns to
+  `BUFFER` or queues with `print -z` via `nh`.
+- **csh / tcsh (`scripts/navio.csh`)**: Provides `pj` and `nh` aliases. `nh`
+  reads `$histfile` (default `~/.history`) directly with `navio -hist`
+  (avoiding `history -S` full-file rewrites and truncation) or falls back to
+  `history -h -r | navio -hist`, printing the selection cleanly without
+  `TIOCSTI`.
 
-`navio_project` reads the root from:
+## 8. Build & Verification
 
-```text
-${NAVIO_PROJECT_ROOT:-$HOME/proj}
-```
-
-It runs `navio -dir "$root"` and changes directory only after a successful,
-non-empty selection. `pj` is its short alias.
-
-### Bash 4+
-
-`scripts/navio.bash` binds `Ctrl-R` with `bind -x`. `navio_history` pipes
-`fc -lnr 1` into Navio, then assigns the result to `READLINE_LINE` and places
-`READLINE_POINT` at the end. The command is not executed.
-
-The `nh` alias remains available. When called as a normal Bash command it
-prints the selected entry; Bash cannot safely modify a future Readline buffer
-after a command has already been accepted. Editable insertion uses `Ctrl-R`.
-
-### Zsh
-
-`scripts/navio.zsh` registers `navio_history` as a ZLE widget and binds it to
-`Ctrl-R`. The selected entry is assigned to `BUFFER`, `CURSOR` moves to the end,
-and ZLE redraws the prompt. When called through `nh`, `print -z` queues the
-entry for the next prompt.
-
-## 8. Build And Release
-
-The native macOS build uses the host C compiler. Docker provides Linux-only
-validation and artifacts:
-
-| Target | Result |
-|---|---|
-| `make` | `build_macos_arm64/navio` |
-| `make linux-x86_64` | `build_linux_x86_64/navio` |
-| `make test-valgrind` | Native-architecture Linux tests under Valgrind |
-| `make test-linux-compat` | Rocky Linux 9 smoke test |
-| `make release` | Both binaries and `release/SHA256SUMS` |
-
-`Dockerfile` builds and strips the static Alpine 3.23/musl binary.
-`Dockerfile.valgrind` builds debug tests on Debian and runs every C test
-under Valgrind. It also runs the Bash and Zsh integration tests.
-
-On macOS, start Docker Desktop before building; Linux requires Docker Engine.
-`make check-docker` checks the client and engine before container targets run.
-Linux artifacts explicitly target `linux/amd64`, including on Apple silicon.
-The `.dockerignore` allowlist sends only build sources to the engine.
-Valgrind checks stop at the first failure.
-
-## 9. Verification
-
-Required checks for a release:
-
-```sh
-make test
-make test-tsan
-make fuzz
-./build_fuzz/fuzz_fuzzy -max_total_time=5
-make test-valgrind
-make test-linux-compat
-make release
-```
-
-Coverage includes argument errors, invalid roots, one-level scanning,
-directory symlinks, mount points, hidden-name policy, query churn, large
-equal-score sets, terminal escape sanitization, Bash/Zsh syntax, aliases, key
-bindings, configurable roots, and roots containing spaces.
+- **Build**: `make linux-x86_64` compiles with
+  `BLOOD_CPU=x86-64-v2 --opt 3 --lto full --target x86_64-unknown-linux-musl`
+  and strips the resulting static binary.
+- **Checks**:
+  - `make test-blood`: `blood check`, `blood test`, subsequence fuzzing,
+    `tests/test_cli.sh`, `tests/test_shell.sh`, and `tests/pty_navio.py`.
+  - `make test-blood-tsan`: ThreadSanitizer PTY verification.
+  - `make test-linux-compat`: Verifies zero `INTERP`/`NEEDED` with `readelf`,
+    runs `tests/rocky-smoke` in stock `rockylinux:9` Docker (`UID 1000`,
+    `--network none`), and boots the stock Rocky 9 kernel in QEMU `-cpu Nehalem`
+    (asserting no AVX2) to verify end-to-end compatibility.

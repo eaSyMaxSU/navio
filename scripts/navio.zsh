@@ -6,20 +6,19 @@ navio_project() {
     local root="${NAVIO_PROJECT_ROOT:-$HOME/proj}"
     local selected
 
-    if [[ ! -d "$root" ]]; then
-        print -u2 -r -- "navio: project root is not a directory: $root"
-        return 2
-    fi
-
     selected="$(command navio -dir "$root")" || return $?
     [[ -n "$selected" ]] || return 1
-    builtin cd -- "$root/$selected"
+    CDPATH= builtin cd -- "${root%/}/$selected"
 }
 
 navio_history() {
     local selected
 
-    selected="$(builtin fc -lnr 1 | command navio)" || return $?
+    if [[ -z "${NAVIO_HIST_PIPE:-}" && -n "${HISTFILE:-}" && -f "$HISTFILE" && -r "$HISTFILE" ]]; then
+        selected="$(command navio -hist "$HISTFILE")" || return $?
+    else
+        selected="$(builtin fc -lnr 1 | command navio -hist)" || return $?
+    fi
     [[ -n "$selected" ]] || return 1
 
     if [[ -n ${WIDGET:-} ]]; then
@@ -35,6 +34,8 @@ alias nh=navio_history
 alias pj=navio_project
 
 if [[ -o interactive ]]; then
+    # Keep $HISTFILE current per command (O(1) append) without fc -AI's ~38 ms O(N) rewrite.
+    [[ -o share_history || -o inc_append_history_time ]] || setopt inc_append_history
     zle -N navio_history
     bindkey '^R' navio_history
 fi

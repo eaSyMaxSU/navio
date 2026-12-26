@@ -25,19 +25,21 @@ priv fn index_at(v: View, row: u64) -> u64 {
     if v.query.is_empty() { row } else { v.matches.indices[row].to_u64() }
 }
 
+@overflow(wrap)
 priv fn highlighted(mut buf: std.bytes.Bytes, text: [u8], query: [u8], width: u64) {
     if width == 0 { return }
-    let hits = positions(query, text)
+    let hits: [u64; 256] = [0; 256]
+    let hit_len = positions_into(query, text, mut hits)
     let start = 0u64
     if text.len() > width {
         buf.push_str("…")
         start = text.len() - width + 1
     }
     let p = 0u64
-    while p < hits.len() && hits[p] < start { p += 1 }
+    while p < hit_len && hits[p] < start { p += 1 }
     let bold = false
     for i in start..text.len() {
-        let hit = p < hits.len() && hits[p] == i
+        let hit = p < hit_len && hits[p] == i
         if hit { p += 1 }
         if hit != bold {
             buf.push_str(if hit { "\x1b[1m" } else { "\x1b[22m" })
@@ -49,8 +51,9 @@ priv fn highlighted(mut buf: std.bytes.Bytes, text: [u8], query: [u8], width: u6
     if bold { buf.push_str("\x1b[22m") }
 }
 
-priv fn frame(items: Items, v: View) -> std.bytes.Bytes {
-    let buf = std.bytes.Bytes.with_capacity(1024)
+@overflow(wrap)
+priv fn render_into(items: Items, v: View, mut buf: std.bytes.Bytes) {
+    buf.clear()
     let width = std.num.max(v.cols, 2) - 2
     let pad = if v.cols > 1 { " " } else { "" }
     let q = v.query.view_of()
@@ -64,7 +67,11 @@ priv fn frame(items: Items, v: View) -> std.bytes.Bytes {
     } else { buf.push_bytes(q[q.len() - len..q.len()]) }
 
     let n = match_count(v)
-    let rows = if v.matches.version != v.version { 0u64 } else {
+    let rows = if v.matches.version != v.version {
+        if v.matches.version == 0 && !q.is_empty() { 0u64 } else {
+            std.num.min(v.height - 1, std.num.max(1, n - std.num.min(v.offset, n)))
+        }
+    } else {
         std.num.min(v.height - 1, std.num.max(1, n - v.offset))
     }
     for row in 0..rows {
@@ -76,14 +83,21 @@ priv fn frame(items: Items, v: View) -> std.bytes.Bytes {
             buf.push_str_range(message, 0, std.num.min(width, message.len()))
         } else {
             let at = v.offset + row
-            if at == v.selected { buf.push_str("\x1b[7m") }
-            highlighted(mut buf, line(items, index_at(v, at)), q, width)
+            if at < n {
+                if at == v.selected { buf.push_str("\x1b[7m") }
+                highlighted(mut buf, line(items, index_at(v, at)), q, width)
+            }
         }
         buf.push_str("\x1b[0m")
     }
     buf.push_str("\x1b[J")
-    if rows > 0 { buf.push_str("\x1b[${rows}A") }
+    if rows > 0 {
+        buf.push_str("\x1b[")
+        buf.push_u64(rows)
+        buf.push_byte('A')
+    }
     let col = len + pad.len() + 1
-    buf.push_str("\x1b[${col}G\x1b[?25h")
-    buf
+    buf.push_str("\x1b[")
+    buf.push_u64(col)
+    buf.push_str("G\x1b[?25h")
 }

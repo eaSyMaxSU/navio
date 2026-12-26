@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""python3 tests/pty_navio.py [--bench] /path/to/navio (Bash 4+, Zsh)."""
+"""python3 tests/pty_navio.py [--bench] /path/to/navio (Linux, Bash 4+, Zsh)."""
 
 import argparse
 import fcntl
@@ -30,7 +30,7 @@ def controlling_tty():
 class Session:
     """Keep the slave open to compare terminal settings after child exit."""
 
-    def __init__(self, binary, data=None, *, directory=None, shell=None, env=None):
+    def __init__(self, binary, data=None, *, directory=None, history=None, shell=None, env=None):
         self.master, self.slave = pty.openpty()
         self.resize(24, 80)
         self.original = termios.tcgetattr(self.slave)
@@ -43,6 +43,10 @@ class Session:
             args = shell or [binary]
             if directory:
                 args += ['-dir', directory]
+            elif history is True:
+                args += ['-hist']
+            elif history:
+                args += ['-hist', history]
             self.start = monotonic()
             self.proc = subprocess.Popen(
                 args, stdin=src if data is not None else self.slave,
@@ -93,11 +97,9 @@ class Session:
 
     def finish(self, keys, status=1, outputs=(b'',)):
         self.send(keys)
-        # Darwin waits for pending terminal output to drain before exiting.
         cleanup = self.until(b'\0338') + self.until(SHOW)
         rc = self.proc.wait(timeout=10)
         assert rc == status, (rc, status)
-        # Darwin revokes the slave when its session leader exits.
         assert termios.tcgetattr(self.master) == self.original, 'terminal settings not restored'
         assert b'\033[J' in cleanup and b'\0338' in cleanup, cleanup
         self.out.seek(0)
@@ -177,8 +179,7 @@ def candidates(binary, root):
     (root / 'file').touch()
     for name, target in [('alias', 'project space'), ('bad', 'missing'), ('link', 'file')]:
         (root / name).symlink_to(target)
-    # APFS rejects invalid UTF-8 filenames.
-    odd = b'odd name' if sys.platform == 'darwin' else b'odd\xffname'
+    odd = b'odd\xffname'
     os.mkdir(os.fsencode(root) + b'/' + odd)
     with Session(binary, directory=root) as t:
         raw = t.frame()
@@ -187,6 +188,30 @@ def candidates(binary, root):
         t.send(b'odd')
         t.frame([b'odd', b'odd name'])
         t.finish(b'\r', 0, (odd + b'\n',))
+
+
+def history_mode(binary, root):
+    hist = root / 'mixed.history'
+    hist.write_bytes(
+        b'#1700000001\n'
+        b'  echo first\n'
+        b'#+1700000002\n'
+        b'echo tcsh_cmd\n'
+        b': 1700000003:0;echo zsh_cmd\n'
+        b'#1700000004\n'
+        b'echo first\n'
+    )
+    with Session(binary, history=hist) as t:
+        t.frame([b'search', b'echo first', b'echo zsh_cmd', b'echo tcsh_cmd'])
+        t.finish(b'\016\r', 0, (b'echo zsh_cmd\n',))
+
+    with Session(binary, b'\t alpha\n  beta\n\t alpha\n', history=True) as t:
+        t.frame([b'search', b'alpha', b'beta'])
+        t.finish(b'\016\r', 0, (b'beta\n',))
+
+    proc = subprocess.run([binary, '-hist', str(root / 'no_such_history')],
+                          stdin=subprocess.DEVNULL, capture_output=True)
+    assert proc.returncode == 2 and b'cannot read history' in proc.stderr, (proc.returncode, proc.stderr)
 
 
 def integration(binary, home, name):
@@ -234,9 +259,6 @@ def integration(binary, home, name):
         t.send(b'pwd\r')
         t.until(os.fsencode(home / 'proj' / 'project space'))
         t.send(b'exit\r')
-        if sys.platform == 'darwin':
-            while select.select([t.master], [], [], 2)[0] and os.read(t.master, 4096):
-                pass
         assert t.proc.wait(timeout=10) == 0
 
 
@@ -272,6 +294,7 @@ if __name__ == '__main__':
         with tempfile.TemporaryDirectory() as tmp:
             keyboard(binary)
             candidates(binary, Path(tmp))
+            history_mode(binary, Path(tmp))
             for name in ('bash', 'zsh'):
                 integration(binary, Path(tmp) / name, name)
-        print('PASS: PTY selection, cleanup, input, directories, Bash and Zsh')
+        print('PASS: PTY selection, cleanup, input, history, directories, Bash and Zsh')

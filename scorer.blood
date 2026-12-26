@@ -1,5 +1,10 @@
 namespace navio
 
+priv const TOP_K: u64 = 256
+priv const PARALLEL_THRESHOLD: u64 = 12000
+priv const PREFIX_STACK_MAX: u64 = 12
+priv const MAX_WORKERS: u64 = 8
+
 priv struct Query {
     priv version: u64,
     priv text: Vec<u8>,
@@ -10,91 +15,466 @@ priv struct Matches {
     priv indices: Vec<u32> = [],
 }
 
-priv struct Cache {
+@derive(Copy)
+priv struct TopEntry {
+    priv score: i32 = -1,
+    priv index: u32 = 0,
+}
+
+@inline(always)
+priv fn entry_worse(a: TopEntry, b: TopEntry) -> bool {
+    a.score < b.score || (a.score == b.score && a.index > b.index)
+}
+
+priv struct TopHeap {
+    priv entries: [TopEntry; 256] = [TopEntry {}; 256],
+    priv len: u64 = 0,
+    priv min_score: i32 = -1,
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn heap_sift_down(mut h: TopHeap, start: u64) {
+    let i = start
+    let n = h.len
+    loop {
+        let left = i * 2 + 1
+        if left >= n { break }
+        let worst = left
+        let right = left + 1
+        if right < n && entry_worse(h.entries[right], h.entries[left]) { worst = right }
+        if entry_worse(h.entries[worst], h.entries[i]) {
+            let tmp = h.entries[i]; h.entries[i] = h.entries[worst]; h.entries[worst] = tmp
+            i = worst
+        } else { break }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn heap_sift_up(mut h: TopHeap, start: u64) {
+    let i = start
+    while i > 0 {
+        let parent = (i - 1) / 2
+        if entry_worse(h.entries[i], h.entries[parent]) {
+            let tmp = h.entries[i]; h.entries[i] = h.entries[parent]; h.entries[parent] = tmp
+            i = parent
+        } else { break }
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn heap_push_asc(mut h: TopHeap, s: i32, idx: u32) {
+    if h.len == TOP_K {
+        if s <= h.min_score { return }
+        h.entries[0] = TopEntry { score: s, index: idx }
+        heap_sift_down(mut h, 0)
+        h.min_score = h.entries[0].score
+        return
+    }
+    let pos = h.len
+    h.entries[pos] = TopEntry { score: s, index: idx }
+    h.len = pos + 1
+    heap_sift_up(mut h, pos)
+    if h.len == TOP_K { h.min_score = h.entries[0].score }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn heap_push_any(mut h: TopHeap, e: TopEntry) {
+    if h.len == TOP_K {
+        if entry_worse(e, h.entries[0]) { return }
+        h.entries[0] = e
+        heap_sift_down(mut h, 0)
+        h.min_score = h.entries[0].score
+        return
+    }
+    let pos = h.len
+    h.entries[pos] = e
+    h.len = pos + 1
+    heap_sift_up(mut h, pos)
+    if h.len == TOP_K { h.min_score = h.entries[0].score }
+}
+
+@overflow(wrap)
+priv fn heap_into_sorted(mut h: TopHeap) -> Vec<u32> {
+    let n = h.len
+    if n == 0 { return [] }
+    let out = Vec.filled(n, 0u32)
+    let rem = n
+    while rem > 0 {
+        rem -= 1
+        out[rem] = h.entries[0].index
+        h.len = rem
+        if rem > 0 {
+            h.entries[0] = h.entries[rem]
+            heap_sift_down(mut h, 0)
+        }
+    }
+    out
+}
+
+priv struct ShardState {
+    priv word_lo: u64 = 0,
+    priv word_hi: u64 = 0,
+    priv masks: Vec<u32> = [],
+    priv masks_ready: bool = false,
+    priv level_words: Vec<Vec<u64>> = [],
+}
+
+priv struct ShardReq {
+    priv version: u64,
+    priv query: Vec<u8>,
+    priv pop_to: u64,
+    priv use_parent: bool,
+    priv push_level: bool,
+    priv build_masks: bool,
+}
+
+priv struct ShardRes {
+    priv heap: TopHeap = TopHeap {},
+    priv matched: u64 = 0,
+    priv cancelled: bool = false,
+}
+
+priv struct PrefixMeta {
     priv prefix: Vec<u8> = [],
-    priv indices: Vec<u32> = [],
+    priv top_indices: Vec<u32> = [],
+    priv match_count: u64 = 0,
 }
 
-// Compute each score bucket's starting slot, then fill in input order.
-// Beyond the ranked prefix, retain every remaining item in input order.
-priv fn rank(indices: [u32], scores: [u16], max_score: u64) -> Vec<u32> {
-    let slots = Vec.filled(max_score + 1, 0u64)
-    for s in scores { slots[s.to_u64()] += 1 }
-    let count = 0u64
-    for i in 0..slots.len() {
-        let s = max_score - i
-        let n = slots[s]
-        slots[s] = count
-        count += n
+@overflow(wrap)
+priv fn shard_build_masks(items: Items, mut ss: ShardState) {
+    if ss.masks_ready { return }
+    let total = item_count(items)
+    let lo = ss.word_lo * 64
+    let hi = std.num.min(ss.word_hi * 64, total)
+    let len = if hi > lo { hi - lo } else { 0u64 }
+    ss.masks = Vec.filled(len, 0u32)
+    let data = items.data.view_of()
+    let spans = items.spans.view_of()
+    for k in 0..len {
+        let sp = spans[lo + k]
+        let off = sp >> 16
+        ss.masks[k] = char_mask_slice(data[off..off + (sp & 0xFFFFu64)])
     }
-    let result = Vec.filled(indices.len(), 0u32)
-    let tail = 4096u64
-    for i in 0..indices.len() {
-        let s = scores[i].to_u64()
-        if slots[s] < 4096 {
-            result[slots[s]] = indices[i]
-            slots[s] += 1
-        } else {
-            result[tail] = indices[i]
-            tail += 1
+    ss.masks_ready = true
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn score_fast(mut pat: Pattern, rows: u64, data: [u8], sp: u64) -> i32 {
+    let off = sp >> 16
+    let len = sp & 0xFFFFu64
+    if rows == 3 { return if len >= 3 { score_row3_padded(pat, data, off, len) } else { -1 } }
+    if rows == 2 { return if len >= 2 { score_row2_padded(pat, data, off, len) } else { -1 } }
+    if rows == 1 { return if len >= 1 { score_row1_padded(pat, data, off, len) } else { -1 } }
+    score_padded(mut pat, data, off, len)
+}
+
+@overflow(wrap)
+priv fn shard_scan(items: Items, query: [u8], version: u64, pop_to: u64, use_parent: bool, push_level: bool,
+                   check_cancel: bool, gen: std.sync.Shared<std.sync.Atomic<u64>>,
+                   mut ss: ShardState) -> ShardRes {
+    if ss.level_words.len() > pop_to { ss.level_words.truncate(pop_to) }
+    let total = item_count(items)
+    let data = items.data.view_of()
+    let spans = items.spans.view_of()
+    let pat = prepare(query)
+    let rows = pat.rows
+    let qmask = pat.qmask
+    let wlo = ss.word_lo
+    let nw = ss.word_hi - wlo
+    let out_words = if push_level { Vec.filled(nw, 0u64) } else { [] }
+    let heap = TopHeap {}
+    let matched = 0u64
+    let base_idx = wlo * 64
+    let use_masks = ss.masks_ready
+    let masks = ss.masks.view_of()
+
+    if use_parent && !ss.level_words.is_empty() {
+        let pwords = ss.level_words[ss.level_words.len() - 1].view_of()
+        for k in 0..nw {
+            if check_cancel && (k & 15u64) == 0u64 {
+                if gen.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Relaxed) }) != version {
+                    return ShardRes { cancelled: true }
+                }
+            }
+            let pw = pwords[k]
+            if pw == 0u64 { continue }
+            let base = (wlo + k) * 64
+            let rem = pw
+            let bits = 0u64
+            while rem != 0u64 {
+                let b = rem.trailing_zeros()
+                rem = rem & (rem - 1u64)
+                let idx = base + b
+                if !use_masks || (masks[idx - base_idx] & qmask) == qmask {
+                    let s = score_fast(mut pat, rows, data, spans[idx])
+                    if s >= 0 {
+                        bits = bits | (1u64 << b)
+                        matched += 1
+                        heap_push_asc(mut heap, s, idx.to_u32())
+                    }
+                }
+            }
+            if push_level { out_words[k] = bits }
+        }
+    } else {
+        for k in 0..nw {
+            if check_cancel && (k & 15u64) == 0u64 {
+                if gen.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Relaxed) }) != version {
+                    return ShardRes { cancelled: true }
+                }
+            }
+            let base = (wlo + k) * 64
+            let lim = std.num.min(base + 64, total)
+            let bits = 0u64
+            let idx = base
+            while idx < lim {
+                if !use_masks || (masks[idx - base_idx] & qmask) == qmask {
+                    let s = score_fast(mut pat, rows, data, spans[idx])
+                    if s >= 0 {
+                        bits = bits | (1u64 << (idx - base))
+                        matched += 1
+                        heap_push_asc(mut heap, s, idx.to_u32())
+                    }
+                }
+                idx += 1
+            }
+            if push_level { out_words[k] = bits }
         }
     }
-    result
+    if push_level { ss.level_words.push(move out_words) }
+    ShardRes { heap, matched, cancelled: false }
 }
 
-priv fn search(items: Items, q: Query, mut cache: Cache, inbox: std.sync.Channel<Query>) -> Matches {
-    let text = q.text.view_of()
-    let narrow = !cache.prefix.is_empty() && std.bytes.starts_with(text, cache.prefix.view_of())
-    let total = if narrow { cache.indices.len() } else { item_count(items) }
-    let indices: Vec<u32> = Vec.with_capacity(total)
-    let scores: Vec<u16> = Vec.with_capacity(total)
-    let pattern = prepare(text)
-    let high = 0u64
-    for i in 0..total {
-        if i % 256 == 0 && (inbox.len() != 0 || inbox.is_closed()) { return Matches {} }
-        let idx = if narrow { cache.indices[i].to_u64() } else { i }
-        let s = score(mut pattern, line(items, idx))
-        if s >= 0 {
-            high = std.num.max(high, s.to_u64())
-            indices.push(idx.to_u32())
-            scores.push(s.to_u16())
-        }
+priv struct SyncScorer {
+    priv shard: ShardState = ShardState {},
+    priv stack: Vec<PrefixMeta> = [],
+    priv ready: bool = false,
+}
+
+@overflow(wrap)
+priv fn search_sync(items: Items, text: [u8], version: u64,
+                    gen: std.sync.Shared<std.sync.Atomic<u64>>, mut sc: SyncScorer) -> Matches {
+    if text.is_empty() {
+        sc.stack.clear()
+        return Matches { version, indices: [] }
     }
-    cache.prefix = q.text.clone()
-    cache.indices = move indices
-    Matches { version: q.version, indices: rank(cache.indices.view_of(), scores.view_of(), high) }
+    let total = item_count(items)
+    if total == 0 { return Matches { version, indices: [] } }
+    if !sc.ready {
+        sc.shard = ShardState { word_lo: 0, word_hi: (total + 63) / 64 }
+        shard_build_masks(items, mut sc.shard)
+        sc.ready = true
+    }
+    while !sc.stack.is_empty() {
+        let top = sc.stack.len() - 1
+        if std.bytes.starts_with(text, sc.stack[top].prefix.view_of()) { break }
+        sc.stack.truncate(top)
+    }
+    let pop_to = sc.stack.len()
+    if pop_to > 0 {
+        let top = pop_to - 1
+        if sc.stack[top].prefix.len() == text.len() {
+            return Matches { version, indices: sc.stack[top].top_indices.clone() }
+        }
+        if sc.stack[top].match_count == 0 { return Matches { version, indices: [] } }
+    }
+    let push_level = pop_to < PREFIX_STACK_MAX
+    let res = shard_scan(items, text, version, pop_to, pop_to > 0, push_level, false, gen, mut sc.shard)
+    let out = heap_into_sorted(mut res.heap)
+    if push_level {
+        let pcopy: Vec<u8> = Vec.with_capacity(text.len())
+        for i in 0..text.len() { pcopy.push(text[i]) }
+        sc.stack.push(PrefixMeta { prefix: move pcopy, top_indices: out.clone(), match_count: res.matched })
+    }
+    Matches { version, indices: move out }
 }
 
-// Thread-safe, coalescing wake hook paired with std.os.term_wake_open.
+priv linear struct HelperArg {
+    priv word_lo: u64,
+    priv word_hi: u64,
+    priv items: std.sync.Shared<Items>,
+    priv gen: std.sync.Shared<std.sync.Atomic<u64>>,
+    priv rx: std.sync.Channel<ShardReq>,
+    priv tx: std.sync.Sink<ShardRes>,
+}
+
+priv fn helper_release(move a: HelperArg) {
+    let HelperArg { items, gen, rx, tx, .. } = move a
+    items.release()
+    std.sync.Shared.release_atomic(move gen)
+    rx.release()
+    tx.release()
+}
+
+priv fn helper_loop(move a: HelperArg) -> u64 {
+    defer helper_release(move a)
+    let ss = ShardState { word_lo: a.word_lo, word_hi: a.word_hi }
+    loop {
+        let req = try { a.rx.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let res = a.items.with(|items: Items| -> ShardRes {
+            if req.build_masks {
+                shard_build_masks(items, mut ss)
+                ShardRes {}
+            } else {
+                shard_scan(items, req.query.view_of(), req.version, req.pop_to,
+                           req.use_parent, req.push_level, true, a.gen, mut ss)
+            }
+        })
+        if a.tx.send(move res).is_err() { break }
+    }
+    0u64
+}
+
 priv shareable extern service Wake {
     priv fn notify(gen: u64) -> i32 = "blood_term_wake"
 }
 
 priv linear struct Worker {
     priv items: std.sync.Shared<Items>,
+    priv gen: std.sync.Shared<std.sync.Atomic<u64>>,
     priv inbox: std.sync.Channel<Query>,
     priv out: std.sync.Sink<Matches>,
     priv wake: std.os.TermWakeHandle,
+    priv ncpus: u64,
 }
 
 priv fn Worker.release(move w: Worker) {
-    let Worker { items, inbox, out, wake } = move w
+    let Worker { items, gen, inbox, out, wake, .. } = move w
     items.release()
+    std.sync.Shared.release_atomic(move gen)
     inbox.release()
     out.release()
 }
 
-priv fn worker(move w: Worker) -> u64 needs { Wake } {
+@overflow(wrap)
+priv fn worker(move w: Worker) -> u64 needs { std.sys.Threads, Wake } {
     defer w.release()
-    let cache = Cache {}
+    let total = w.items.with(|items: Items| -> u64 { item_count(items) })
+    let num_words = (total + 63) / 64
+    let nworkers = std.num.max(1u64, std.num.min(std.num.min(MAX_WORKERS, w.ncpus), num_words))
+    let chunk = (num_words + nworkers - 1) / nworkers
+    let done_ch = std.sync.Channel.unbounded<ShardRes>()
+    defer done_ch.release()
+
+    let helper_txs: Vec<std.sync.Sink<ShardReq>> = Vec.with_capacity(nworkers)
+    let helper_ths: Vec<std.sys.Thread<u64>> = Vec.with_capacity(nworkers)
+    let ss0 = ShardState { word_lo: 0, word_hi: std.num.min(chunk, num_words) }
+
+    let spawn_failed = false
+    for w_idx in 1..nworkers {
+        let lo = w_idx * chunk
+        if lo >= num_words { break }
+        let hi = std.num.min(lo + chunk, num_words)
+        let ch = std.sync.Channel.unbounded<ShardReq>()
+        let tx = ch.sink()
+        let arg = HelperArg {
+            word_lo: lo, word_hi: hi,
+            items: w.items.share(), gen: w.gen.share(),
+            rx: move ch, tx: done_ch.sink(),
+        }
+        match std.sys.Thread.spawn(move arg, { move a => helper_loop(move a) }) {
+            .Ok(th) => { helper_txs.push(move tx); helper_ths.push(move th) },
+            .Err(e) => {
+                let std.sys.Thread.SpawnError { arg: failed_arg, .. } = move e
+                helper_release(move failed_arg)
+                tx.release()
+                spawn_failed = true
+                break
+            },
+        }
+    }
+    if spawn_failed {
+        let old_txs = std.mem.replace(mut helper_txs, [])
+        let old_ths = std.mem.replace(mut helper_ths, [])
+        for old_tx in move old_txs { old_tx.release() }
+        for old_th in move old_ths { let _ = std.sys.Thread.join(move old_th) }
+        ss0.word_hi = num_words
+    }
+    let nhelpers = helper_txs.len()
+    defer {
+        for tx in move helper_txs { tx.release() }
+        for th in move helper_ths { let _ = std.sys.Thread.join(move th) }
+    }
+
+    let stack: Vec<PrefixMeta> = []
+    let masks_built = false
     loop {
         let q = try { w.inbox.recv()? } catch { std.sync.ChannelClosed {} => break }
         if w.inbox.is_closed() { break }
-        if w.inbox.len() > 0 { continue }
-        let batch = w.items.with(|items: Items| -> Matches { search(items, q, mut cache, w.inbox) })
-        if batch.version == 0 || w.inbox.len() > 0 { continue }
-        if w.out.send(move batch).is_err() { break }
+        if q.version != w.gen.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Relaxed) }) { continue }
+        let text = q.text.view_of()
+        if text.is_empty() {
+            stack.clear()
+            if w.out.send(Matches { version: q.version, indices: [] }).is_err() { break }
+            let _ = Wake.notify(w.wake.to_u64())
+            continue
+        }
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            if std.bytes.starts_with(text, stack[top].prefix.view_of()) { break }
+            stack.truncate(top)
+        }
+        let pop_to = stack.len()
+        if pop_to > 0 {
+            let top = pop_to - 1
+            if stack[top].prefix.len() == text.len() {
+                if w.out.send(Matches { version: q.version, indices: stack[top].top_indices.clone() }).is_err() { break }
+                let _ = Wake.notify(w.wake.to_u64())
+                continue
+            }
+            if stack[top].match_count == 0 {
+                if w.out.send(Matches { version: q.version, indices: [] }).is_err() { break }
+                let _ = Wake.notify(w.wake.to_u64())
+                continue
+            }
+        }
+        let use_parent = pop_to > 0
+        let push_level = pop_to < PREFIX_STACK_MAX
+        for i in 0..nhelpers {
+            let _ = helper_txs[i].send(ShardReq {
+                version: q.version, query: q.text.clone(),
+                pop_to, use_parent, push_level, build_masks: false,
+            })
+        }
+        let res0 = w.items.with(|items: Items| -> ShardRes {
+            shard_scan(items, text, q.version, pop_to, use_parent, push_level, true, w.gen, mut ss0)
+        })
+        let cancelled = res0.cancelled
+        let total_matched = res0.matched
+        let merged = res0.heap
+        for _ in 0..nhelpers {
+            let r = try { done_ch.recv()? } catch { std.sync.ChannelClosed {} => { cancelled = true; break } }
+            if r.cancelled { cancelled = true }
+            if !cancelled {
+                total_matched += r.matched
+                for k in 0..r.heap.len { heap_push_any(mut merged, r.heap.entries[k]) }
+            }
+        }
+        if cancelled { continue }
+        let result = heap_into_sorted(mut merged)
+        if push_level {
+            stack.push(PrefixMeta { prefix: q.text.clone(), top_indices: result.clone(), match_count: total_matched })
+        }
+        if q.version != w.gen.with(|a: std.sync.Atomic<u64>| -> u64 { a.load(std.sync.Ordering.Relaxed) }) { continue }
+        if w.out.send(Matches { version: q.version, indices: move result }).is_err() { break }
         let _ = Wake.notify(w.wake.to_u64())
+        if !masks_built && w.inbox.len() == 0 && !w.inbox.is_closed() {
+            for i in 0..nhelpers {
+                let _ = helper_txs[i].send(ShardReq {
+                    version: 0, query: [], pop_to: 0, use_parent: false, push_level: false, build_masks: true,
+                })
+            }
+            w.items.with(|items: Items| { shard_build_masks(items, mut ss0) })
+            for _ in 0..nhelpers {
+                let _ = try { done_ch.recv()? } catch { std.sync.ChannelClosed {} => break }
+            }
+            masks_built = true
+        }
     }
     0u64
 }
@@ -110,12 +490,12 @@ priv fn spawn_worker(move w: Worker) -> std.sys.Thread<u64> needs { std.sys.Thre
     }
 }
 
-test "rank promotes late winners, keeps stable ties and all unranked items" {
-    let ids: Vec<u32> = []
-    for i in 0..4100 { ids.push(i.to_u32()) }
-    let scores = Vec.filled(ids.len(), 5u16)
-    scores[4099] = 6
-    let result = rank(ids.view_of(), scores.view_of(), 6)
-    assert result.len() == 4100 && result[0] == 4099
-    for i in 1..4100 { assert result[i] == (i - 1).to_u32() }
+test "top-K heap promotes late winners and keeps stable index ties" {
+    let h = TopHeap {}
+    for i in 0..4100u32 { heap_push_asc(mut h, 5, i) }
+    heap_push_asc(mut h, 6, 4099u32)
+    let result = heap_into_sorted(mut h)
+    assert result.len() == TOP_K
+    assert result[0] == 4099u32
+    for i in 1..TOP_K { assert result[i] == (i - 1).to_u32() }
 }
