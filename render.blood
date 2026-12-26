@@ -1,0 +1,89 @@
+namespace navio
+
+priv struct View {
+    priv query: Vec<u8> = [],
+    priv matches: Matches = Matches {},
+    priv version: u64 = 0,
+    priv selected: u64 = 0,
+    priv offset: u64 = 0,
+    priv height: u64 = 10,
+    priv cols: u64 = 80,
+    priv total: u64,
+}
+
+priv fn resize(mut v: View, size: std.sys.Winsize) {
+    let rows = size.rows.to_u64()
+    v.height = if rows == 0 { 10 } else { std.num.min(10, std.num.max(2, rows) - 1) }
+    v.cols = if size.cols == 0 { 80 } else { size.cols.to_u64() }
+}
+
+priv fn match_count(v: View) -> u64 {
+    if v.query.is_empty() { v.total } else { v.matches.indices.len() }
+}
+
+priv fn index_at(v: View, row: u64) -> u64 {
+    if v.query.is_empty() { row } else { v.matches.indices[row].to_u64() }
+}
+
+priv fn highlighted(mut buf: std.bytes.Bytes, text: [u8], query: [u8], width: u64) {
+    if width == 0 { return }
+    let hits = positions(query, text)
+    let start = 0u64
+    if text.len() > width {
+        buf.push_str("…")
+        start = text.len() - width + 1
+    }
+    let p = 0u64
+    while p < hits.len() && hits[p] < start { p += 1 }
+    let bold = false
+    for i in start..text.len() {
+        let hit = p < hits.len() && hits[p] == i
+        if hit { p += 1 }
+        if hit != bold {
+            buf.push_str(if hit { "\x1b[1m" } else { "\x1b[22m" })
+            bold = hit
+        }
+        let c = text[i]
+        buf.push_byte(if c >= 32 && c <= 126 { c } else { ' ' })
+    }
+    if bold { buf.push_str("\x1b[22m") }
+}
+
+priv fn frame(items: Items, v: View) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(1024)
+    let width = std.num.max(v.cols, 2) - 2
+    let pad = if v.cols > 1 { " " } else { "" }
+    let q = v.query.view_of()
+    let len = std.num.min(q.len(), width)
+    buf.push_str("\x1b[?25l\r\x1b[0m\x1b[2K")
+    buf.push_str(pad)
+    if q.is_empty() {
+        buf.push_str("\x1b[2m")
+        buf.push_str_range("search", 0, std.num.min(width, 6))
+        buf.push_str("\x1b[0m")
+    } else { buf.push_bytes(q[q.len() - len..q.len()]) }
+
+    let n = match_count(v)
+    let rows = if v.matches.version != v.version { 0u64 } else {
+        std.num.min(v.height - 1, std.num.max(1, n - v.offset))
+    }
+    for row in 0..rows {
+        buf.push_str("\r\n\x1b[2K")
+        buf.push_str(pad)
+        if n == 0 {
+            let message = if v.total == 0 { "No items" } else { "No matches" }
+            buf.push_str("\x1b[2m")
+            buf.push_str_range(message, 0, std.num.min(width, message.len()))
+        } else {
+            let at = v.offset + row
+            if at == v.selected { buf.push_str("\x1b[7m") }
+            highlighted(mut buf, line(items, index_at(v, at)), q, width)
+        }
+        buf.push_str("\x1b[0m")
+    }
+    buf.push_str("\x1b[J")
+    if rows > 0 { buf.push_str("\x1b[${rows}A") }
+    let col = len + pad.len() + 1
+    buf.push_str("\x1b[${col}G\x1b[?25h")
+    buf
+}

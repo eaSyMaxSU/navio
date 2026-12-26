@@ -1,0 +1,86 @@
+namespace navio
+
+// One immutable byte pool, shared between rendering and scoring. Offsets
+// remain valid when the pool grows, including across stdin read boundaries.
+priv struct Items {
+    priv data: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv ends: Vec<u64> = [0u64],
+}
+
+priv fn item_count(items: Items) -> u64 { items.ends.len() - 1 }
+
+priv fn line(items: Items, i: u64) -> [u8] {
+    items.data.view_range(items.ends[i], items.ends[i + 1])
+}
+
+priv fn directories(root: [u8]) -> Items needs { std.os.Libc } fails { std.os.Errno } {
+    let dir = std.os.DirFd.open_dir_bytes(root)?
+    defer dir.close_quiet()
+    let cursor = std.os.DirCursor.new()
+    let buf = std.bytes.Bytes.new()
+    let items = Items {}
+    while cursor.next(dir, mut buf, 65536)? is .Some(e) {
+        let name = buf.view_range(e.name_off, e.name_off + e.name_len)
+        if name[0] == '.' { continue }
+        // DT_UNKNOWN and DT_LNK need a following stat relative to the open root.
+        if e.dtype is 0 | 10 {
+            let is_dir = try { std.sys.stat_meta(dir.fstatat_bytes(name, 0)?).kind == .Dir }
+                catch { std.os.Errno { .. } => false }
+            if !is_dir { continue }
+        } else if e.dtype != 4 { continue }
+        items.data.push_bytes(name)
+        items.ends.push(items.data.len())
+    }
+    items
+}
+
+priv fn history() -> Items needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let items = Items {}
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let truncated = 0u64
+    let overflow = false
+    let start = 0u64
+    loop {
+        buf.clear()
+        let n = std.sys.Stdio.read_in(mut buf)?
+        let input = buf.view_of()
+        let at = 0u64
+        loop {
+            let end = std.bytes.find_byte(input, at, n, '\n')
+            let keep = std.num.min(end - at, 4095 - (items.data.len() - start))
+            items.data.push_bytes(input[at..at + keep])
+            // Discard unbounded overlong tails without counting trailing CRs.
+            for i in at + keep..end {
+                if input[i] != '\r' { overflow = true; break }
+            }
+            if end == n && n != 0 { break }
+            let len = items.data.len()
+            if overflow {
+                truncated += 1
+                overflow = false
+            } else {
+                while len > start && items.data.view_of()[len - 1] == '\r' { len -= 1 }
+                items.data.truncate(len)
+            }
+            if len > start { items.ends.push(len); start = len }
+            if end == n { break }
+            at = end + 1
+        }
+        if n == 0 { break }
+    }
+    if truncated > 0 {
+        let plural = if truncated == 1 { "" } else { "s" }
+        std.sys.Stdio.eprintln("navio: ${truncated} input line${plural} exceeded 4095 bytes and were truncated")
+    }
+    items
+}
+
+test "history strips trailing CRs, skips empty lines and keeps an unterminated tail" {
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text("\r\nabc\r\r\n\nlast")
+        let items = history()?
+        assert item_count(items) == 2
+        assert std.slice.eq(line(items, 0), "abc")
+        assert std.slice.eq(line(items, 1), "last")
+    }
+}

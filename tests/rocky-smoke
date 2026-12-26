@@ -1,0 +1,79 @@
+#!/bin/bash
+# Shared by the unmodified container image and the VM. script supplies a real
+# controlling PTY even when the host runs headless.
+set -euo pipefail
+export PATH=/suite:$PATH SHELL=/bin/bash TERM=xterm LC_ALL=C HOME=/tmp
+cd "$HOME"
+grep '^Rocky Linux release 9\.' /etc/rocky-release
+echo "Test UID: $UID"
+[[ $UID == 1000 ]]
+mkdir -p 'root with spaces/project with spaces' 'root with spaces/.hidden'
+touch regular-file
+for root in missing regular-file; do
+  status=0
+  navio -dir "$root" </dev/null >out 2>err || status=$?
+  [[ $status == 2 && ! -s out ]]
+  case $root in
+    missing) grep -q 'cannot stat' err ;;
+    regular-file) grep -q 'is not a directory' err ;;
+  esac
+done
+echo 'PASS: invalid roots'
+
+# Wait for the first frame rather than sending keys before TCSAFLUSH.
+wait_for() {
+  local deadline=$((SECONDS + 8))
+  until grep -aFq "$1" transcript; do
+    if (( SECONDS >= deadline )); then echo "Timed out waiting for $1" >&2; exit 1; fi
+    sleep 0.05
+  done
+}
+keys() {
+  if [[ $1 == history ]]; then
+    wait_for 'navio-ready> '
+    printf '\022' # Ctrl-R
+  fi
+  wait_for $'\033[?25l'
+  case $1 in
+    pipe) printf '\016\r' ;; # Ctrl-N, Enter
+    directory) printf '\r' ;;
+    cancel) printf '\033' ;;
+    history)
+      printf '\r'
+      wait_for 'navio-ready> : >executed'
+      printf ' #edited\024' # edit at the cursor, then inspect with Ctrl-T
+      ;;
+  esac
+}
+
+for check in pipe directory cancel history; do
+  echo "Testing $check"
+  export check
+  : >transcript
+  keys "$check" | script -qefc '
+    set -eu
+    stty rows 24 cols 80
+    before=$(stty -g)
+    case $check in
+      pipe)
+        result=$(printf "alpha\nbeta\n" | navio)
+        [[ $result == beta ]]
+        ;;
+      directory)
+        result=$(navio -dir "root with spaces")
+        [[ $result == "project with spaces" ]]
+        ;;
+      cancel)
+        status=0
+        result=$(printf "foo\n" | navio) || status=$?
+        [[ $status == 1 && -z $result ]]
+        ;;
+      history)
+        bash --noprofile --rcfile /suite/rocky-bashrc -i
+        [[ ! -e executed && $(cat readline) == ": >executed #edited" ]]
+        ;;
+    esac
+    [[ $(stty -g) == "$before" ]]
+  ' /dev/null >transcript || { cat transcript; exit 1; }
+  echo "PASS: $check and stty restore"
+done

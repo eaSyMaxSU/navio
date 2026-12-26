@@ -1,0 +1,6 @@
+Package {
+    name: "navio"
+    toolchain: "0.0.23"
+    entry: "navio.main"
+    ffi: Ffi { symbols: ["blood_term_wake"] }
+}

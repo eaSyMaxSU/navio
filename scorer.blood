@@ -1,0 +1,121 @@
+namespace navio
+
+priv struct Query {
+    priv version: u64,
+    priv text: Vec<u8>,
+}
+
+priv struct Matches {
+    priv version: u64 = 0,
+    priv indices: Vec<u32> = [],
+}
+
+priv struct Cache {
+    priv prefix: Vec<u8> = [],
+    priv indices: Vec<u32> = [],
+}
+
+// Compute each score bucket's starting slot, then fill in input order.
+// Beyond the ranked prefix, retain every remaining item in input order.
+priv fn rank(indices: [u32], scores: [u16], max_score: u64) -> Vec<u32> {
+    let slots = Vec.filled(max_score + 1, 0u64)
+    for s in scores { slots[s.to_u64()] += 1 }
+    let count = 0u64
+    for i in 0..slots.len() {
+        let s = max_score - i
+        let n = slots[s]
+        slots[s] = count
+        count += n
+    }
+    let result = Vec.filled(indices.len(), 0u32)
+    let tail = 4096u64
+    for i in 0..indices.len() {
+        let s = scores[i].to_u64()
+        if slots[s] < 4096 {
+            result[slots[s]] = indices[i]
+            slots[s] += 1
+        } else {
+            result[tail] = indices[i]
+            tail += 1
+        }
+    }
+    result
+}
+
+priv fn search(items: Items, q: Query, mut cache: Cache, inbox: std.sync.Channel<Query>) -> Matches {
+    let text = q.text.view_of()
+    let narrow = !cache.prefix.is_empty() && std.bytes.starts_with(text, cache.prefix.view_of())
+    let total = if narrow { cache.indices.len() } else { item_count(items) }
+    let indices: Vec<u32> = Vec.with_capacity(total)
+    let scores: Vec<u16> = Vec.with_capacity(total)
+    let pattern = prepare(text)
+    let high = 0u64
+    for i in 0..total {
+        if i % 256 == 0 && (inbox.len() != 0 || inbox.is_closed()) { return Matches {} }
+        let idx = if narrow { cache.indices[i].to_u64() } else { i }
+        let s = score(mut pattern, line(items, idx))
+        if s >= 0 {
+            high = std.num.max(high, s.to_u64())
+            indices.push(idx.to_u32())
+            scores.push(s.to_u16())
+        }
+    }
+    cache.prefix = q.text.clone()
+    cache.indices = move indices
+    Matches { version: q.version, indices: rank(cache.indices.view_of(), scores.view_of(), high) }
+}
+
+// Thread-safe, coalescing wake hook paired with std.os.term_wake_open.
+priv shareable extern service Wake {
+    priv fn notify(gen: u64) -> i32 = "blood_term_wake"
+}
+
+priv linear struct Worker {
+    priv items: std.sync.Shared<Items>,
+    priv inbox: std.sync.Channel<Query>,
+    priv out: std.sync.Sink<Matches>,
+    priv wake: std.os.TermWakeHandle,
+}
+
+priv fn Worker.release(move w: Worker) {
+    let Worker { items, inbox, out, wake } = move w
+    items.release()
+    inbox.release()
+    out.release()
+}
+
+priv fn worker(move w: Worker) -> u64 needs { Wake } {
+    defer w.release()
+    let cache = Cache {}
+    loop {
+        let q = try { w.inbox.recv()? } catch { std.sync.ChannelClosed {} => break }
+        if w.inbox.is_closed() { break }
+        if w.inbox.len() > 0 { continue }
+        let batch = w.items.with(|items: Items| -> Matches { search(items, q, mut cache, w.inbox) })
+        if batch.version == 0 || w.inbox.len() > 0 { continue }
+        if w.out.send(move batch).is_err() { break }
+        let _ = Wake.notify(w.wake.to_u64())
+    }
+    0u64
+}
+
+priv fn spawn_worker(move w: Worker) -> std.sys.Thread<u64> needs { std.sys.Threads, Wake } fails { std.sys.IoError } {
+    match std.sys.Thread.spawn(move w, { move arg => worker(move arg) }) {
+        .Ok(thread) => thread,
+        .Err(e) => {
+            let std.sys.Thread.SpawnError { arg, error } = move e
+            arg.release()
+            fail error
+        },
+    }
+}
+
+test "rank promotes late winners, keeps stable ties and all unranked items" {
+    let ids: Vec<u32> = []
+    for i in 0..4100 { ids.push(i.to_u32()) }
+    let scores = Vec.filled(ids.len(), 5u16)
+    scores[4099] = 6
+    let result = rank(ids.view_of(), scores.view_of(), 6)
+    assert result.len() == 4100 && result[0] == 4099
+    for i in 1..4100 { assert result[i] == (i - 1).to_u32() }
+}

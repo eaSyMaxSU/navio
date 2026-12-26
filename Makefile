@@ -13,6 +13,11 @@ BUILD_TSAN = build_tsan
 FUZZ_DIR   = fuzz
 BUILD_FUZZ = build_fuzz
 BUILD_LINUX_X86_64 = build_linux_x86_64
+BLOOD_DIR = build/blood-0.0.23-$(shell uname -s)-$(shell uname -m)
+BLOOD = $(BLOOD_DIR)/blood
+BLOOD_SRCS = $(wildcard *.blood) package.lock
+LINUX_BIN = $(BUILD_LINUX_X86_64)/navio
+MAC_BIN = build/navio_macos_arm64
 
 SRCS      = $(wildcard $(SRC_DIR)/*.c)
 OBJS      = $(SRCS:$(SRC_DIR)/%.c=$(BUILD_DIR)/%.o)
@@ -22,7 +27,7 @@ VALGRIND_IMAGE = navio-valgrind
 LINUX_IMAGE = navio-linux-x86_64
 
 # Test sources
-TEST_SRCS = $(wildcard $(TEST_DIR)/*.c)
+TEST_SRCS = $(wildcard $(TEST_DIR)/test_*.c)
 TEST_BINS = $(TEST_SRCS:$(TEST_DIR)/%.c=$(BUILD_DIR)/%)
 
 # Fuzz sources (built only on demand; uses clang/libFuzzer)
@@ -30,7 +35,8 @@ FUZZ_SRCS = $(wildcard $(FUZZ_DIR)/*.c)
 FUZZ_BINS = $(FUZZ_SRCS:$(FUZZ_DIR)/fuzz_%.c=$(BUILD_FUZZ)/fuzz_%)
 
 .PHONY: all clean test test-valgrind test-tsan test-all release \
-        check-docker linux-x86_64 compat-rocky9 test-linux-compat \
+        check-docker linux-x86_64 linux-c macos-arm64 compat-rocky9 test-linux-compat \
+        test-blood test-blood-tsan bench-blood \
         compile_commands.json fuzz
 
 all: $(BUILD_DIR)/$(TARGET)
@@ -114,34 +120,64 @@ compile_commands.json:
 
 # --- Platform targets ---
 
-linux-x86_64: check-docker
-	rm -rf $(BUILD_LINUX_X86_64)
-	mkdir -p $(BUILD_LINUX_X86_64)
+linux-c: check-docker
+	mkdir -p build/linux-c
 	$(DOCKER) build --platform linux/amd64 --file Dockerfile \
 		--tag $(LINUX_IMAGE) .
 	@set -eu; \
 		container_id="$$( $(DOCKER) create --platform linux/amd64 \
 			$(LINUX_IMAGE) /navio --help )"; \
 		trap '$(DOCKER) rm -f "$$container_id" >/dev/null 2>&1 || true' EXIT INT TERM; \
-		$(DOCKER) cp "$$container_id:/navio" $(BUILD_LINUX_X86_64)/$(TARGET); \
+		$(DOCKER) cp "$$container_id:/navio" build/linux-c/navio; \
 		$(DOCKER) rm "$$container_id" >/dev/null; \
 		trap - EXIT INT TERM
 
-compat-rocky9: linux-x86_64
-	$(DOCKER) run --rm --platform linux/amd64 \
-		-v "$$(pwd)/$(BUILD_LINUX_X86_64):/work:ro" \
-		rockylinux:9 /work/$(TARGET) --help >/dev/null
-	@echo "Rocky Linux 9 compatibility check passed"
+$(BLOOD): scripts/blood-toolchain.sh
+	sh $< $(BLOOD_DIR)
 
-test-linux-compat: compat-rocky9
-	@echo "Linux compatibility checks passed"
+linux-x86_64: $(LINUX_BIN)
 
-release: all linux-x86_64
-	rm -rf release
+$(BUILD_LINUX_X86_64)/navio: $(BLOOD_SRCS) $(BLOOD)
+	mkdir -p $(@D)
+	BLOOD_CPU=generic $(BLOOD) build --release --target x86_64-unknown-linux-musl -o $@
+	$(STRIP) $@
+
+macos-arm64: build/navio_macos_arm64
+
+build/navio_macos_arm64: $(BLOOD_SRCS) $(BLOOD)
+	test "$$(uname -s)-$$(uname -m)" = Darwin-arm64
+	$(BLOOD) build --release -o $@
+	$(STRIP) $@
+	codesign -fs - $@
+
+test-blood: $(BLOOD)
+	$(BLOOD) check
+	$(BLOOD) test
+	$(BLOOD) test --fuzz 1000 -k subsequence
+	$(BLOOD) build --release -o build/navio
+	sh tests/test_cli.sh build/navio
+	sh tests/test_shell.sh
+	python3 tests/pty_navio.py build/navio
+	PATH="$(CURDIR)/$(BLOOD_DIR):$$PATH" sh tests/fuzzy_diff.sh
+
+test-blood-tsan: $(BLOOD)
+	$(BLOOD) build --tsan -o build/navio-tsan
+	python3 tests/pty_navio.py build/navio-tsan
+
+bench-blood: all linux-x86_64
+	python3 tests/pty_navio.py --bench $(BUILD_DIR)/$(TARGET)
+	python3 tests/pty_navio.py --bench $(LINUX_BIN)
+
+compat-rocky9 test-linux-compat: $(LINUX_BIN)
+	bash tests/rocky.sh $<
+
+# Package existing stripped files only. Never rebuild a tested artifact here.
+release:
+	file $(MAC_BIN) | grep -E 'Mach-O .*arm64'
+	file $(LINUX_BIN) | grep -E 'ELF .*x86-64.*statically linked'
 	mkdir -p release
-	cp $(BUILD_DIR)/$(TARGET) release/navio_macos_arm64
-	cp $(BUILD_LINUX_X86_64)/$(TARGET) release/navio_linux_x86_64
-	$(STRIP) release/navio_macos_arm64
+	install -m 755 $(MAC_BIN) release/navio_macos_arm64
+	install -m 755 $(LINUX_BIN) release/navio_linux_x86_64
 	cd release && shasum -a 256 navio_macos_arm64 navio_linux_x86_64 > SHA256SUMS
 	@echo "Release binaries:"
 	@ls -la release/
@@ -152,4 +188,4 @@ release: all linux-x86_64
 
 clean:
 	rm -rf $(BUILD_DIR) $(BUILD_TSAN) $(BUILD_FUZZ) $(BUILD_LINUX_X86_64) \
-	       build_arm build_x86_64 release compile_commands.json
+	       build build_arm build_x86_64 release compile_commands.json

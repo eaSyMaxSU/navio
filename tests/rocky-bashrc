@@ -1,0 +1,6 @@
+source /suite/navio.bash
+HISTFILE=
+history -c
+history -s ': >executed'
+bind -x '"\C-t":printf "%s" "$READLINE_LINE" >readline; exit'
+PS1='navio-ready> '

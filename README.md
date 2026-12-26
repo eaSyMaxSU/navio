@@ -5,31 +5,66 @@ Navio is a small terminal fuzzy selector for two shell workflows:
 - editable Bash/Zsh history search
 - one-level project directory selection
 
-It is written in C and produces native macOS arm64 and static Linux x86_64
-binaries.
+The Blood rewrite targets Rocky Linux 9 x86_64 and macOS 15+ arm64. The
+[v3.4.0 C release](https://github.com/eaSyMaxSU/navio/releases/tag/v3.4.0)
+remains the stable version while the rewrite is being tested.
 
-## Build
+## Install a prebuilt binary
+
+Download your platform's binary and `SHA256SUMS` from the same release into
+an empty directory. Run the corresponding commands there. The Linux binary
+is static and needs no extra packages or root access on Rocky Linux 9.
+
+Linux x86_64:
 
 ```sh
-make                    # Native macOS arm64 binary
-make test               # Unit, CLI, Bash, and Zsh tests
-make test-tsan          # ThreadSanitizer tests
-make fuzz               # Build the fuzzy-matcher fuzz target
-make test-valgrind      # Native Linux Valgrind checks via Docker
-make linux-x86_64       # Static Linux x86_64 binary via Docker
-make test-linux-compat  # Smoke test on Rocky Linux 9 via Docker
-make release            # Both release binaries plus SHA256SUMS
-make clean
+sha256sum --ignore-missing -c SHA256SUMS &&
+  install -Dm755 navio_linux_x86_64 "$HOME/.local/bin/navio"
 ```
 
-Native builds require a C11 compiler and POSIX threads. The tests also use
-Bash and Zsh. Container targets require Docker with a running engine: start
-Docker Desktop on macOS, or Docker Engine on Linux. Run `make check-docker`
-to check the connection. Override the client with `DOCKER=/path/to/docker`.
+macOS arm64:
 
-Linux release builds explicitly use `linux/amd64`; Docker Desktop provides
-emulation on Apple silicon. Valgrind runs in a native-architecture Linux
-container. The resulting binaries run directly on their target machines.
+```sh
+grep '  navio_macos_arm64$' SHA256SUMS | shasum -a 256 -c - &&
+  mkdir -p "$HOME/.local/bin" &&
+  install -m755 navio_macos_arm64 "$HOME/.local/bin/navio"
+```
+
+Add `export PATH="$HOME/.local/bin:$PATH"` to your shell startup file before
+the shell integration. To roll back, repeat the installation with the binary
+and checksums from v3.4.0.
+
+## Build and test
+
+The Blood targets download and verify Blood 0.0.23 using `curl`, `shasum`
+and `tar`. Build Linux on a glibc x86_64 host with Clang 19, LLD 19 and
+`musl-dev` (on Debian, `export PATH=/usr/lib/llvm-19/bin:$PATH`). Build
+macOS on Apple silicon with Xcode command line tools. Tests use a C compiler,
+Python 3, Bash and Zsh. The sanitizer also needs the Clang runtime.
+
+```sh
+make linux-x86_64       # build_linux_x86_64/navio (generic CPU, static musl)
+make macos-arm64        # build/navio_macos_arm64 (ad hoc signed)
+make test-blood         # Fuzz, compare with C and exercise real terminals
+make test-blood-tsan    # ThreadSanitizer on Linux
+make bench-blood        # Compare local C and Blood on 50k/100k histories
+make test-linux-compat  # Test the stripped Linux binary in Docker and QEMU
+```
+
+The C reference still builds with `make` (native) or `make linux-c` (Docker).
+Use `make test`, `make test-tsan`, `make fuzz` and `make test-valgrind` for C.
+
+For packaging, bring both tested files to the paths above on one host and
+run `make release`. It copies them into `release/` and writes `SHA256SUMS`
+without rebuilding. Before promotion, download all three prerelease assets
+into `download/` and run these checks on Linux with Docker, binutils, curl,
+bsdtar and `qemu-system-x86_64`. The VM uses a Rocky 9 kernel and a Nehalem
+CPU without AVX2. Neither test installs packages in the guest.
+
+```sh
+(cd download && sha256sum -c SHA256SUMS) &&
+  make test-linux-compat LINUX_BIN=download/navio_linux_x86_64
+```
 
 ## Command Line
 

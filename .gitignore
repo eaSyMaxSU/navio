@@ -55,6 +55,7 @@ dkms.conf
 *.dwo
 
 # Project build directories
+.blood/
 build/
 build_arm/
 build_macos_arm64/

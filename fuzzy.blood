@@ -1,0 +1,122 @@
+namespace navio
+
+priv fn fuzzy_lower(c: u8) -> u8 {
+    if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+}
+
+priv fn fuzzy_bonus(candidate: [u8], j: u64, q: u8) -> i32 {
+    let c = candidate[j]
+    let base: i32 = if c == q { 17 } else { 16 }
+    if j == 0 { return base + 8 + 6 }
+    let prev = candidate[j - 1]
+    if prev is '/' | '.' | '_' | '-' | ' ' { return base + 8 }
+    if prev >= 'a' && prev <= 'z' && c >= 'A' && c <= 'Z' { return base + 4 }
+    base
+}
+
+// Reuse one DP column per query. Only the active prefix needs resetting.
+priv struct Pattern {
+    priv rows: u64,
+    priv raw: [u8; 256] = [0; 256],
+    priv lower: [u8; 256] = [0; 256],
+    priv h: [i32; 256] = [0; 256],
+    priv gap: [i32; 256] = [0; 256],
+}
+
+priv fn prepare(query: [u8]) -> Pattern {
+    let p = Pattern { rows: std.num.min(query.len(), 256) }
+    for i in 0..p.rows {
+        p.raw[i] = query[i]
+        p.lower[i] = fuzzy_lower(query[i])
+    }
+    p
+}
+
+priv fn score(mut p: Pattern, candidate: [u8]) -> i32 {
+    let rows = p.rows
+    let cols = std.num.min(candidate.len(), 4096)
+    if rows == 0 { return 0 }
+    if rows > cols { return -1 }
+
+    let target = p.lower[0]
+    let best: i32 = -1
+    if rows == 1 {
+        for j in 0..cols {
+            if fuzzy_lower(candidate[j]) == target {
+                best = std.num.max(best, fuzzy_bonus(candidate, j, p.raw[0]))
+                if best >= 25 { return best }
+            }
+        }
+        return best
+    }
+
+    // Reject missing subsequences before DP: local scores can restart at a suffix.
+    let matched: u64 = 0
+    for j in 0..cols {
+        if fuzzy_lower(candidate[j]) == target {
+            matched += 1
+            if matched == rows { break }
+            target = p.lower[matched]
+        }
+    }
+    if matched < rows { return -1 }
+
+    // Once the final query byte cannot occur again, gaps can only lower
+    // the last row. Skip long irrelevant tails (IDs, paths, arguments).
+    while fuzzy_lower(candidate[cols - 1]) != target { cols -= 1 }
+
+    // Sweep by column so scratch space scales with the query limit, not PATH_MAX.
+    for i in 0..rows { p.h[i] = 0; p.gap[i] = 0 }
+    for j in 0..cols {
+        let c = fuzzy_lower(candidate[j])
+        let diagonal: i32 = 0
+        for i in 0..rows {
+            let left = p.h[i]
+            p.gap[i] = std.num.max(left - 3, p.gap[i] - 1)
+            let cell = std.num.max(0, p.gap[i])
+            if c == p.lower[i] {
+                let bonus = fuzzy_bonus(candidate, j, p.raw[i])
+                if diagonal > 0 { bonus += 4 }
+                cell = std.num.max(cell, diagonal + bonus)
+            }
+            p.h[i] = cell
+            diagonal = left
+        }
+        best = std.num.max(best, p.h[rows - 1])
+    }
+    best
+}
+
+/// Leftmost greedy highlights use the full views, without the scorer's caps.
+pub fn positions(query: [u8], candidate: [u8]) -> Vec<u64> {
+    if query.is_empty() || query.len() > candidate.len() { return [] }
+    let result: Vec<u64> = Vec.with_capacity(query.len())
+    let target = fuzzy_lower(query[0])
+    for j in 0..candidate.len() {
+        if fuzzy_lower(candidate[j]) == target {
+            result.push(j)
+            if result.len() == query.len() { return result }
+            target = fuzzy_lower(query[result.len()])
+        }
+    }
+    []
+}
+
+test "scoring and greedy highlights agree on subsequence membership" (seed: u64, mut t: std.Tape) {
+    let candidate: Vec<u8> = []
+    let query: Vec<u8> = []
+    let alphabet: [u8] = "_aAbB/- "
+    for _ in 0..t.pick(64) {
+        let c = alphabet[t.pick(alphabet.len())]
+        candidate.push(c)
+        if t.pick(4) == 0 { query.push(c) }
+    }
+    if query.is_empty() || t.bool() { query.push(alphabet[t.pick(alphabet.len())]) }
+    let hits = positions(query.view_of(), candidate.view_of())
+    let pattern = prepare(query.view_of())
+    assert (score(mut pattern, candidate.view_of()) >= 0) == (hits.len() == query.len())
+    for i in 0..hits.len() {
+        assert i == 0 || hits[i - 1] < hits[i]
+        assert fuzzy_lower(query[i]) == fuzzy_lower(candidate[hits[i]])
+    }
+}
